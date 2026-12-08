@@ -1203,6 +1203,13 @@ class MailFoxmailView extends ItemView {
       window.clearTimeout(this.refreshTimer);
       this.refreshTimer = null;
     }
+    // 清理阅读器注入的构造式样式表（插件目录禁止 style 元素，改用 adoptedStyleSheets）
+    if (this.adoptedSheets.length > 0) {
+      document.adoptedStyleSheets = (document.adoptedStyleSheets || []).filter(
+        (s: any) => !this.adoptedSheets.includes(s)
+      );
+      this.adoptedSheets = [];
+    }
   }
 
   private addToolbarButton(parent: HTMLElement, icon: string, label: string, title: string, onClick: () => void) {
@@ -1504,6 +1511,8 @@ class MailFoxmailView extends ItemView {
   /** 中栏：邮件列表 */
   private renderToken = 0;
   private bodyTextCache = new Map<string, string>();
+  /** 阅读器通过 adoptedStyleSheets 注入的构造式样式表（视图关闭时清理） */
+  private adoptedSheets: CSSStyleSheet[] = [];
 
   /** 读取笔记正文的纯文本（去 frontmatter/HTML 标签/Markdown 语法），带缓存 */
   private async bodyTextOf(entry: MailEntry): Promise<string> {
@@ -1913,63 +1922,41 @@ class MailFoxmailView extends ItemView {
             });
           });
           
-          // 提取 body 的 innerHTML
-          const bodyContent = doc.body.innerHTML;
-          
-          // 兜底：再按文本移除残留的 script 与内联事件处理器
-          const sanitized = bodyContent
-            .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-            .replace(/\son\w+\s*=\s*"[^"]*"/gi, '')
-            .replace(/\son\w+\s*=\s*'[^']*'/gi, '');
+          // 安全清理（DOM 级）：移除 script/style/link/meta/base/iframe/object/embed，
+          // 邮件里的 <style> 常含 body/html 全局选择器，直接注入会污染整个 Obsidian 的字体与样式
+          doc.body.querySelectorAll('script, style, link, meta, base, iframe, object, embed').forEach(el => el.remove());
+          doc.body.querySelectorAll('*').forEach(el => {
+            Array.from(el.attributes).forEach(attr => {
+              if (/^on/i.test(attr.name)) {
+                el.removeAttribute(attr.name);
+              } else if ((attr.name === 'href' || attr.name === 'src') && /^\s*javascript:/i.test(attr.value)) {
+                el.removeAttribute(attr.name);
+              }
+            });
+          });
           
           // 创建包装器，应用 body 的样式
           const wrapper = contentEl.createDiv('obmail-html-wrapper');
           if (bodyStyle) {
             wrapper.setAttr('style', bodyStyle);
           }
-          wrapper.innerHTML = sanitized;
+          // 用 DOM 节点迁移渲染（插件目录禁止 innerHTML 不安全赋值）：把解析清理后的 body 子节点直接移入包装器
+          while (doc.body.firstChild) {
+            wrapper.appendChild(doc.body.firstChild);
+          }
           
-          // 注入重置样式，确保邮件内容在 Obsidian 中正常显示
-          const resetStyle = wrapper.createEl('style');
-          resetStyle.textContent = `
-            .obmail-html-wrapper {
-              padding: 16px;
-              overflow: auto;
-              min-height: 400px;
-              height: auto;
-              width: 100%;
-              box-sizing: border-box;
-            }
-            .obmail-html-wrapper::after {
-              content: "";
-              display: table;
-              clear: both;
-            }
-            .obmail-html-wrapper * {
-              max-width: 100%;
-              box-sizing: border-box;
-            }
-            .obmail-html-wrapper table {
-              border-collapse: collapse;
-              width: 100%;
-            }
-            .obmail-html-wrapper img {
-              max-width: 100%;
-              height: auto;
-            }
-            .obmail-html-wrapper div {
-              max-width: 100%;
-            }
-          `;
-          
-          // 注入作用域 CSS（从 frontmatter 读取）
+          // 注入作用域 CSS（从 frontmatter 读取）：插件目录禁止 createEl('style')，改用构造式样式表
           const fm = (this.app.metadataCache.getFileCache(entry.file)?.frontmatter || {}) as Record<string, any>;
           if (fm.obmailscope && fm.obmailcss) {
             const scopedCss = String(fm.obmailcss);
-            // 创建 style 元素注入作用域 CSS
-            const styleEl = contentEl.createEl('style');
-            styleEl.textContent = scopedCss;
-            contentEl.insertBefore(styleEl, contentEl.firstChild);
+            try {
+              const sheet = new CSSStyleSheet();
+              sheet.replaceSync(scopedCss);
+              document.adoptedStyleSheets = [...(document.adoptedStyleSheets || []), sheet];
+              this.adoptedSheets.push(sheet); // 记录以便视图关闭时清理
+            } catch (e) {
+              console.warn('作用域 CSS 注入失败（构造式样式表不可用）:', e);
+            }
           }
           
           // 附件清单按 Markdown 渲染为可点击链接（点击由上方委托处理器解析打开）

@@ -408,6 +408,7 @@
     margin-left: auto;
     display: flex;
     align-items: center;
+    gap: 6px;
 }
 
 .foxmail-search-input {
@@ -423,6 +424,126 @@
 .foxmail-search-input:focus {
     border-color: var(--interactive-accent);
     outline: none;
+}
+
+/* ---------- 高级搜索 ---------- */
+.foxmail-advsearch-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    border-radius: 13px;
+    cursor: pointer;
+    color: var(--text-muted);
+    flex-shrink: 0;
+}
+
+.foxmail-advsearch-toggle svg {
+    width: 15px;
+    height: 15px;
+}
+
+.foxmail-advsearch-toggle:hover {
+    background: var(--background-modifier-hover);
+    color: var(--text-normal);
+}
+
+.foxmail-advsearch-toggle.is-active {
+    background: var(--interactive-accent);
+    color: var(--text-on-accent);
+}
+
+/* 搜索命中词高亮（列表行/邮件头/文档正文共用） */
+.foxmail-hit {
+    background: var(--background-modifier-warning-hover, rgba(255, 213, 79, 0.5));
+    color: inherit;
+    border-radius: 2px;
+    padding: 0 1px;
+    font-weight: 600;
+}
+
+.foxmail-advsearch {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 6px 10px;
+    background: var(--background-secondary);
+    border-bottom: 1px solid var(--background-modifier-border);
+    flex-shrink: 0;
+}
+
+.foxmail-advsearch.is-collapsed {
+    display: none;
+}
+
+.foxmail-advsearch-row {
+    display: flex;
+    gap: 10px;
+}
+
+.foxmail-advsearch-field {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1 1 0;
+    min-width: 0;
+}
+
+.foxmail-advsearch-label {
+    font-size: 12px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.foxmail-advsearch-input,
+.foxmail-advsearch-select {
+    flex: 1;
+    min-width: 0;
+    padding: 4px 8px;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: 4px;
+    background: var(--background-primary);
+    color: var(--text-normal);
+    font-size: 12px;
+}
+
+.foxmail-advsearch-input:focus,
+.foxmail-advsearch-select:focus {
+    outline: none;
+    border-color: var(--interactive-accent);
+}
+
+.foxmail-advsearch-flags {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+}
+
+.foxmail-advsearch-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--text-normal);
+    cursor: pointer;
+}
+
+.foxmail-advsearch-clear {
+    margin-left: auto;
+    padding: 3px 10px;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: 4px;
+    background: var(--background-primary);
+    color: var(--text-muted);
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.foxmail-advsearch-clear:hover {
+    color: var(--text-error);
+    border-color: var(--text-error);
 }
 
 /* ---------- 整体布局：左右两列 ---------- */
@@ -732,7 +853,7 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
-    overflow: hidden;
+    overflow: auto;
 }
 
 .foxmail-reader-empty {
@@ -1273,4 +1394,42 @@
 
 .obmail-contact-item:hover {
     background: var(--background-modifier-hover);
+}
+
+/* ====================================
+   邮件阅读器 HTML 包装器（插件阅读视图）
+   替代原内联 <style> 元素注入（插件目录禁止创建 style 元素）
+   ==================================== */
+.obmail-html-wrapper {
+    padding: 16px;
+    overflow: auto;
+    min-height: 400px;
+    height: auto;
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.obmail-html-wrapper::after {
+    content: "";
+    display: table;
+    clear: both;
+}
+
+.obmail-html-wrapper * {
+    max-width: 100%;
+    box-sizing: border-box;
+}
+
+.obmail-html-wrapper table {
+    border-collapse: collapse;
+    width: 100%;
+}
+
+.obmail-html-wrapper img {
+    max-width: 100%;
+    height: auto;
+}
+
+.obmail-html-wrapper div {
+    max-width: 100%;
 }
