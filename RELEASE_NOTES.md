@@ -1,5 +1,23 @@
 # 📧 Mail as Notes（Ob-Mail）发布说明
 
+## v1.4.4（2026-12-08）—— 插件目录审查 Error 清零
+
+针对社区评审自动扫描的两项 **Error** 整改（阻断上架项）：
+
+**Error（已修复）**
+- 阅读器 HTML 渲染不再使用 `innerHTML` 赋值：改用 DOMParser 解析清理后通过 DOM 节点迁移（`appendChild`）渲染，杜绝不安全 innerHTML
+- 移除全部 `createEl('style')` 注入：reset 样式移入 `styles.css`（`.obmail-html-wrapper` 静态规则）；每封邮件的作用域 CSS 改用构造式样式表 `CSSStyleSheet` + `document.adoptedStyleSheets`（构造式样式表在 Obsidian 环境可用，替代被禁的 style 元素），视图关闭时自动清理
+- 新增 `versions.json` 版本映射（1.4.0–1.4.4 → minAppVersion 1.11.4）
+
+**本次一并修复（符合 Obsidian 工程规范）**
+- 全部 `setTimeout`/`clearTimeout` 改为 `window.*` 系列（弹出窗口兼容）
+- DOM 回调参数不再返回 Promise：openBox 异步流程重构为同步回调 + `void` 显式执行
+- 字符类正则移除不必要的 `\[` 转义
+- README 补充 Privacy & Data Handling（网络仅连用户配置的 IMAP/SMTP、无遥测、Keychain 存储凭证、Vault 枚举仅在索引重建/存量修复时触发、附件经 fs 落盘说明、备份建议）
+
+**Warning（存量延期项，不阻断发布，详见 docs/ANALYSIS.md §6.2）**
+- 大范围 `any` 类型收敛、floating promise 显式化、声明式设置 API `getSettingDefinitions()`、console 日志精简
+
 ## v1.4.3（2026-12-08）—— 超大邮件正文可读 + 内联图片修复
 
 **超大邮件附件（仅正文收取模式）**

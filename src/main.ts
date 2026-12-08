@@ -1200,7 +1200,7 @@ class MailFoxmailView extends ItemView {
 
   async onClose() {
     if (this.refreshTimer !== null) {
-      window.clearTimeout(this.refreshTimer);
+      window.window.clearTimeout(this.refreshTimer);
       this.refreshTimer = null;
     }
     // 清理阅读器注入的构造式样式表（插件目录禁止 style 元素，改用 adoptedStyleSheets）
@@ -1227,8 +1227,8 @@ class MailFoxmailView extends ItemView {
     if (f && f.path && !String(f.path).startsWith(this.plugin.settings.obmailStoragePath)) {
       return;
     }
-    if (this.refreshTimer !== null) window.clearTimeout(this.refreshTimer);
-    this.refreshTimer = window.setTimeout(() => {
+    if (this.refreshTimer !== null) window.window.clearTimeout(this.refreshTimer);
+    this.refreshTimer = window.window.setTimeout(() => {
       this.refreshTimer = null;
       this.refresh();
     }, 800);
@@ -1525,7 +1525,7 @@ class MailFoxmailView extends ItemView {
       text = body
         .replace(/<style[\s\S]*?<\/style>/gi, ' ')
         .replace(/<[^>]+>/g, ' ')
-        .replace(/[#>*_`~\[\]()!|-]/g, ' ')
+        .replace(/[#>*_`~[\]()!|-]/g, ' ')
         .replace(/\s+/g, ' ')
         .toLowerCase();
     } catch { text = ''; }
@@ -2429,7 +2429,7 @@ function buildContactField(plugin: MailPlugin, parent: HTMLElement, label: strin
   input.addEventListener('input', updateOptions);
   input.addEventListener('focus', updateOptions);
   input.addEventListener('blur', () => {
-    window.setTimeout(() => { drop.addClass('is-hidden'); }, 150);
+    window.window.setTimeout(() => { drop.addClass('is-hidden'); }, 150);
   });
 
   // 粘贴识别：支持 姓名<邮箱> 列表，逗号/分号/换行/制表符分隔，自动去重、规范化并存入联系人
@@ -2876,23 +2876,23 @@ class ObMailComposeView extends ItemView {
     progress.open();
     progress.setStatus('正在连接邮件服务器…');
     // 简单分阶段提示，让长发送过程有进度反馈
-    const stageTimer = window.setTimeout(() => {
+    const stageTimer = window.window.setTimeout(() => {
       progress.setStatus(this.attachments.length > 0 ? '正在上传附件并发送邮件…' : '正在发送邮件，请稍候…');
     }, 1200);
 
     try {
       await this.plugin.sendEmail(form.account, form.to, form.subject, form.body, this.attachments, form.cc, form.bcc, this.sourceFile || undefined, this.draftFile || undefined);
-      window.clearTimeout(stageTimer);
+      window.window.clearTimeout(stageTimer);
       this.dirty = false;
       progress.close();
       // 发送成功后关闭标签页（成功 Notice 由 sendEmail 内部提示）
       await this.leaf.detach();
     } catch (err) {
-      window.clearTimeout(stageTimer);
+      window.window.clearTimeout(stageTimer);
       console.error('发送邮件失败:', err);
       // 失败 Notice 由 sendEmail 内部提示，这里只展示可重试状态后关闭弹窗
       progress.setStatus('发送失败，可修改后重新发送');
-      window.setTimeout(() => progress.close(), 1500);
+      window.window.setTimeout(() => progress.close(), 1500);
       // 恢复发送能力，允许用户修改后重试
       this.sending = false;
       if (this.sendBtn) this.sendBtn.disabled = false;
@@ -3007,7 +3007,7 @@ export default class MailPlugin extends Plugin {
     this.registerEvent(this.app.workspace.on('file-open', (file) => {
       if (file && file.extension === 'md') {
         // 延迟执行，等待 Obsidian 渲染完成（window.setTimeout 兼容弹出窗口）
-        window.setTimeout(() => {
+        window.window.setTimeout(() => {
           this.checkAndApplyEmailNoteClass();
         }, 100);
       }
@@ -3861,7 +3861,7 @@ export default class MailPlugin extends Plugin {
                 const tasks: Promise<void>[] = [];
                 let watchdog: any;
                 const cleanup = () => {
-                  if (watchdog) { clearTimeout(watchdog); watchdog = undefined; }
+                  if (watchdog) { window.clearTimeout(watchdog); watchdog = undefined; }
                   client.removeListener('end', onDead);
                   client.removeListener('close', onDead);
                 };
@@ -3877,7 +3877,7 @@ export default class MailPlugin extends Plugin {
                 const onDead = () => finish(new Error('connection closed'), true);
                 client.once('end', onDead);
                 client.once('close', onDead);
-                watchdog = setTimeout(() => finish(new Error(`UID ${uid} 仅正文 FETCH 超时`), true), FETCH_TIMEOUT_MS);
+                watchdog = window.setTimeout(() => finish(new Error(`UID ${uid} 仅正文 FETCH 超时`), true), FETCH_TIMEOUT_MS);
 
                 (async () => {
                   console.log(`UID ${uid}：超大邮件，改用 BODYSTRUCTURE 仅取正文（跳过大附件）`);
@@ -3976,7 +3976,7 @@ export default class MailPlugin extends Plugin {
                 // 自身的 end/error，导致此处 await 永久挂起、重连续传逻辑永不执行。
                 // 因此同时监听底层连接的 end/close，并加超时看门狗，任一发生即以“连接断开”结束本次 FETCH。
                 const cleanup = () => {
-                  if (watchdog) { clearTimeout(watchdog); watchdog = undefined; }
+                  if (watchdog) { window.clearTimeout(watchdog); watchdog = undefined; }
                   client.removeListener('end', onDead);
                   client.removeListener('close', onDead);
                 };
@@ -4009,7 +4009,7 @@ export default class MailPlugin extends Plugin {
 
                 client.once('end', onDead);
                 client.once('close', onDead);
-                watchdog = setTimeout(() => finish(new Error(`UID ${uid} FETCH 超时（连接可能被服务器挂起）`), true), FETCH_TIMEOUT_MS);
+                watchdog = window.setTimeout(() => finish(new Error(`UID ${uid} FETCH 超时（连接可能被服务器挂起）`), true), FETCH_TIMEOUT_MS);
                 f.once('error', (err: any) => { finish(err); });
                 f.once('end', () => { finish(); });
               };
@@ -4017,7 +4017,7 @@ export default class MailPlugin extends Plugin {
               const attemptOnce = (uid: number) =>
                 new Promise<{ received: boolean; dropped: boolean }>(r => fetchAttempt(uid, r));
 
-              const sleep = (ms: number) => new Promise<void>(res => setTimeout(res, ms));
+              const sleep = (ms: number) => new Promise<void>(res => window.setTimeout(res, ms));
 
               const persistProgress = async () => {
                 plugin.settings.fetchedEmailIds[account.id] = fetchedIds;
@@ -4409,36 +4409,44 @@ export default class MailPlugin extends Plugin {
     const imapClient = await this.connectIMAP(account);
     try {
       await new Promise<void>((resolve, reject) => {
-        const openBoxTimer = setTimeout(() => reject(new Error('openBox 超时（30s）')), 30000);
-        imapClient.openBox('INBOX', false, async (err: any) => {
-          clearTimeout(openBoxTimer);
-          if (err) { console.error('openBox 失败:', err?.message || err); reject(err); return; }
-          try {
-            if (!(uid > 0) && messageIdHint) {
-              uid = await new Promise<number>((res, rej) => {
-                imapClient.search([['HEADER', 'Message-ID', messageIdHint]], (e: any, uids: number[]) => {
-                  if (e || !uids || uids.length === 0) { rej(e || new Error('未在服务器找到该邮件')); return; }
-                  res(uids[0]);
-                });
-              });
-              console.log(`无 uid frontmatter，按 Message-ID 检索到 UID ${uid}`);
-            }
-            if (!(uid > 0)) {
-              new Notice('该笔记缺少 IMAP UID 与 Message-ID，无法定位邮件（请先重新收取此邮件）');
-              resolve();
-              return;
-            }
-            await this.fetchFullEmailByUid(imapClient, uid, noteFile, account);
-            resolve();
-          } catch (e) {
-            reject(e);
-          }
+        const openBoxTimer = window.setTimeout(() => reject(new Error('openBox 超时（30s）')), 30000);
+        imapClient.openBox('INBOX', false, (err: any) => {
+          if (err) { window.clearTimeout(openBoxTimer); console.error('openBox 失败:', err?.message || err); reject(err); return; }
+          const uidRef = { v: uid };
+          // DOM/回调参数按 void 返回期望执行，显式 void 防止 Promise 被当作返回值
+          void this.openBoxThenDownload(imapClient, uidRef, messageIdHint, noteFile, account, resolve, reject).finally(() => {
+            window.clearTimeout(openBoxTimer);
+          });
         });
       });
     } finally {
       try { imapClient.end(); } catch (e) { console.warn('关闭 IMAP 连接时忽略异常:', (e as any)?.message); }
     }
     return uid > 0 ? 1 : 0;
+  }
+
+  /** openBox 成功后的后续流程（按 Message-ID 定位 UID → 整封取回 → 附件落盘更新笔记） */
+  private async openBoxThenDownload(imapClient: any, uidRef: { v: number }, messageIdHint: string, noteFile: TFile, account: MailAccount, resolve: () => void, reject: (e: any) => void): Promise<void> {
+    if (!(uidRef.v > 0) && messageIdHint) {
+      try {
+        uidRef.v = await new Promise<number>((res, rej) => {
+          imapClient.search([['HEADER', 'Message-ID', messageIdHint]], (e: any, uids: number[]) => {
+            if (e || !uids || uids.length === 0) { rej(e || new Error('未在服务器找到该邮件')); return; }
+            res(uids[0]);
+          });
+        });
+        console.log(`无 uid frontmatter，按 Message-ID 检索到 UID ${uidRef.v}`);
+      } catch (se) {
+        console.warn('按 Message-ID 检索失败:', (se as any)?.message || se);
+      }
+    }
+    if (!(uidRef.v > 0)) {
+      new Notice('该笔记缺少 IMAP UID 与 Message-ID，无法定位邮件（请先重新收取此邮件）');
+      resolve();
+      return;
+    }
+    await this.fetchFullEmailByUid(imapClient, uidRef.v, noteFile, account);
+    resolve();
   }
 
   /** 按 UID 整封取回邮件并把附件补进笔记（原笔记附件区/frontmatter 被原地更新） */
@@ -4584,56 +4592,15 @@ export default class MailPlugin extends Plugin {
       const imapClient = await this.connectIMAP(account);
       try {
         await new Promise<void>((resolve, reject) => {
-          const openBoxTimer = setTimeout(() => reject(new Error('openBox 超时（30s）')), 30000);
-          imapClient.openBox('INBOX', false, async (err: any) => {
-            clearTimeout(openBoxTimer);
-            if (err) { console.error(`openBox 失败:`, err?.message || err); reject(err); return; }
-            try {
-              for (const item of items) {
-                const fm = item.fm;
-                let uid = Number(fm.uid);
-                if (!(uid > 0) && fm.mailID) {
-                  try {
-                    uid = await new Promise<number>((res, rej) => {
-                      imapClient.search([['HEADER', 'Message-ID', String(fm.mailID)]], (e: any, uids: number[]) => {
-                        if (e || !uids || uids.length === 0) rej(e || new Error('not found'));
-                        else res(uids[0]);
-                      });
-                    });
-                    console.log(`按 Message-ID 检索到 UID ${uid}: ${item.file.path}`);
-                  } catch (se) {
-                    console.warn(`检索 Message-ID 失败（${item.file.path}）:`, (se as any)?.message || se);
-                    uid = 0;
-                  }
-                }
-                if (!(uid > 0)) { failed++; continue; }
-                try {
-                  const emailBuffer = await new Promise<Buffer>((res, rej) => {
-                    let buf = Buffer.alloc(0);
-                    const f = imapClient.fetch([uid], { bodies: '' });
-                    f.on('message', (msg: any) => msg.on('body', (s: any) => s.on('data', (c: any) => { buf = Buffer.concat([buf, c]); })));
-                    f.once('error', rej);
-                    f.once('end', () => res(buf));
-                  });
-                  const parsed = await mailparser.simpleParser(emailBuffer, { skipImageLinks: true, defaultCharset: 'utf-8' });
-                  const attachments = parsed?.attachments || [];
-                  const content = await this.app.vault.read(item.file);
-                  const newBody = this.replaceCidRefsInNote(content, String(parsed.html || ''), attachments);
-                  if (newBody !== content) {
-                    await this.app.vault.modify(item.file, newBody);
-                    fixed++;
-                    console.log(`已修复内联图片: ${item.file.path}`);
-                  } else {
-                    console.warn(`修复无变化（cid 未匹配到附件 Content-ID）: ${item.file.path}`);
-                    failed++;
-                  }
-                } catch (e) {
-                  console.error(`修复 ${item.file.path} 失败:`, (e as any)?.message || e);
-                  failed++;
-                }
-              }
+          const openBoxTimer = window.setTimeout(() => reject(new Error('openBox 超时（30s）')), 30000);
+          imapClient.openBox('INBOX', false, (err: any) => {
+            if (err) { window.clearTimeout(openBoxTimer); console.error('openBox 失败:', err?.message || err); reject(err); return; }
+            void this.repairCidNotesForAccount(items, imapClient).then((r) => {
+              fixed += r.fixed;
+              failed += r.failed;
+              window.clearTimeout(openBoxTimer);
               resolve();
-            } catch (e) { reject(e); }
+            }, (e) => { window.clearTimeout(openBoxTimer); reject(e); });
           });
         });
       } finally {
@@ -4641,6 +4608,56 @@ export default class MailPlugin extends Plugin {
       }
     }
     return { scanned: candidates.length, fixed, failed };
+  }
+
+  /** 逐笔记取回邮件并替换 cid: 引用（单账户单连接内执行） */
+  private async repairCidNotesForAccount(items: Array<{ file: TFile; fm: Record<string, any> }>, imapClient: any): Promise<{ fixed: number; failed: number }> {
+    let fixed = 0;
+    let failed = 0;
+    for (const item of items) {
+      const fm = item.fm;
+      let uid = Number(fm.uid);
+      if (!(uid > 0) && fm.mailID) {
+        try {
+          uid = await new Promise<number>((res, rej) => {
+            imapClient.search([['HEADER', 'Message-ID', String(fm.mailID)]], (e: any, uids: number[]) => {
+              if (e || !uids || uids.length === 0) rej(e || new Error('not found'));
+              else res(uids[0]);
+            });
+          });
+          console.log(`按 Message-ID 检索到 UID ${uid}: ${item.file.path}`);
+        } catch (se) {
+          console.warn(`检索 Message-ID 失败（${item.file.path}）:`, (se as any)?.message || se);
+          uid = 0;
+        }
+      }
+      if (!(uid > 0)) { failed++; continue; }
+      try {
+        const emailBuffer = await new Promise<Buffer>((res, rej) => {
+          let buf = Buffer.alloc(0);
+          const f = imapClient.fetch([uid], { bodies: '' });
+          f.on('message', (msg: any) => msg.on('body', (s: any) => s.on('data', (c: any) => { buf = Buffer.concat([buf, c]); })));
+          f.once('error', rej);
+          f.once('end', () => res(buf));
+        });
+        const parsed = await mailparser.simpleParser(emailBuffer, { skipImageLinks: true, defaultCharset: 'utf-8' });
+        const attachments = parsed?.attachments || [];
+        const content = await this.app.vault.read(item.file);
+        const newBody = this.replaceCidRefsInNote(content, String(parsed.html || ''), attachments);
+        if (newBody !== content) {
+          await this.app.vault.modify(item.file, newBody);
+          fixed++;
+          console.log(`已修复内联图片: ${item.file.path}`);
+        } else {
+          console.warn(`修复无变化（cid 未匹配到附件 Content-ID）: ${item.file.path}`);
+          failed++;
+        }
+      } catch (e) {
+        console.error(`修复 ${item.file.path} 失败:`, (e as any)?.message || e);
+        failed++;
+      }
+    }
+    return { fixed, failed };
   }
 
   /** 轻量判断笔记正文是否含 cid: 图片引用（读全文一次，结果不缓存） */
@@ -5571,7 +5588,7 @@ ${bodyContent}
         // 如果不是最后一次尝试，等待一段时间后重试
         if (attempt < maxRetries) {
           console.log(`等待 2 秒后进行下一次尝试...`);
-          await new Promise(resolve => window.setTimeout(resolve, 2000));
+          await new Promise(resolve => window.window.setTimeout(resolve, 2000));
         }
       }
     }

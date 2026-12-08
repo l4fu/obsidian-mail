@@ -5,8 +5,16 @@
 在 Obsidian 中收发邮件的桌面端插件。核心理念：**每一封邮件都是一条 Markdown 笔记**——收取的邮件解析为带 frontmatter 的 Markdown 文件存入 Vault，天然融入 Obsidian 的双链、搜索与知识管理体系；同时提供 Foxmail 风格的三栏邮件视图与标签页式写信界面，兼顾传统邮件客户端的操作习惯。
 
 - 插件 ID：`ob-mail-client`（插件名：**Mail as Notes**）
-- 当前版本：**1.4.2**（变更见 [RELEASE_NOTES.md](RELEASE_NOTES.md)）
+- 当前版本：**1.4.4**（变更见 [RELEASE_NOTES.md](RELEASE_NOTES.md)）
 - 界面视图：Foxmail 三栏视图（账户/文件夹树 + 邮件列表 + 阅读窗格）
+
+## Privacy & Data Handling / 隐私与数据处理
+
+- **Networking**: the plugin connects **only** to the IMAP/SMTP servers you configure. There is **no telemetry, no analytics, and no data sent to the plugin author's servers**.
+- **Credentials**: email passwords/auth codes are stored via Obsidian's **Keychain** (`secretStorage`) or your OS keychain provider. A legacy plaintext fallback exists for migration; new setups should use Keychain.
+- **Vault access**: emails, contacts and drafts are stored as Markdown notes inside your vault; attachments are written next to the notes. The plugin enumerates vault files only for (a) rebuilding its already-fetched message index, (b) repairing legacy style/image issues — both are user-triggered or start-of-load maintenance, and are documented in RELEASE_NOTES.md.
+- **Vault-external access**: attachment files are written to your local filesystem via the Node `fs` API (outside Obsidian's vault abstraction), which is required to save downloaded email attachments. The plugin never reads arbitrary files beyond this purpose.
+- **Backups**: because mail is stored as ordinary notes, your existing vault backup/sync covers email data. Deleting a mail note (or emptying Trash) removes the mail from the vault — restore from backup if needed.
 
 ## 功能清单
 
