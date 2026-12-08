@@ -36,7 +36,7 @@
 {你的仓库}/.obsidian/snippets/
 
 # 当前仓库路径：
-Note-安全运营模板库/.obsidian/snippets/
+{你的仓库}/.obsidian/snippets/
 ```
 
 ### 步骤 3：在 Obsidian 中启用

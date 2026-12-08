@@ -45,11 +45,20 @@ function simpleHash(str: string): string {
  */
 function extractStyles(html: string): { css: string; html: string } {
   const cssParts: string[] = [];
-  const cleaned = html.replace(/<style[^>]*>([\s\S]*?)<\/style>/gi, (_m, css) => {
+  let cleaned = html.replace(/<style[^>]*>([\s\S]*?)<\/style>/gi, (_m, css) => {
     cssParts.push(css);
     return '';
   });
+  // 未闭合的 <style>：浏览器会把其后全部内容当作 CSS 吞掉，这里同样丢弃，避免全局样式注入
+  cleaned = cleaned.replace(/<style\b[^>]*>[\s\S]*$/gi, '');
   return { css: cssParts.join('\n'), html: cleaned };
+}
+
+/** 移除全部 <style> 块（含未闭合的），防止邮件 CSS 污染 Obsidian 全局样式 */
+function stripStyleBlocks(html: string): string {
+  return html
+    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*$/gi, '');
 }
 
 /**
@@ -57,6 +66,8 @@ function extractStyles(html: string): { css: string; html: string } {
  * 处理：选择器列表、body/html、@media 等 at 规则、keyframes 百分比
  */
 function scopeCss(css: string, scope: string): string {
+  // @import 会加载外部全局样式，无法作用域化，直接移除
+  css = css.replace(/@import\s+[^;]+;?/gi, '');
   return css.replace(/([^{}]+)\{([^{}]*)\}/g, (m, selector: string, body: string) => {
     const sel = selector.trim();
     if (!sel) return m;
@@ -92,6 +103,32 @@ function normalizeHtmlBlock(html: string): string {
 }
 
 /**
+ * 将 HTML 中的 cid: 引用内嵌为 data URI。
+ * Foxmail 等客户端把图片以内嵌附件（CID）形式发送，mailparser 不会改写 HTML 里的 src，
+ * 直接保存会导致 Obsidian 显示裂图（小叉号）。这里按 cid 匹配附件并以 base64 内联。
+ * 返回 { html, inlinedCids }：inlinedCids 为已成功内联的 cid 集合。
+ */
+function inlineCidImages(html: string, attachments: any[]): { html: string; inlinedCids: Set<string> } {
+  const inlinedCids = new Set<string>();
+  if (!attachments || attachments.length === 0) return { html, inlinedCids };
+  const out = html.replace(/\b(src|background|poster)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi, (full, _attr: string, dq: string, sq: string) => {
+    const v = dq ?? sq ?? '';
+    if (!/^cid:/i.test(v)) return full;
+    const raw = v.replace(/^cid:/i, '').trim();
+    // Foxmail 引用常带 _Foxmail.N@ 前缀（cid:_Foxmail.0@<guid>），而附件 Content-ID 是裸 guid，两种形式都匹配
+    const cid = raw.replace(/^_Foxmail\.\d+@/, '');
+    const att = attachments.find(a => (a.cid || '') === cid) || attachments.find(a => (a.cid || '') === raw);
+    if (!att || !att.content) return full;
+    const content = Buffer.isBuffer(att.content) ? att.content : Buffer.from(att.content);
+    if (content.length > 8 * 1024 * 1024) return full; // 超大内嵌图放弃内联，避免笔记失控膨胀
+    const mime = att.contentType || 'application/octet-stream';
+    inlinedCids.add(cid);
+    return full.replace(v, `data:${mime};base64,${content.toString('base64')}`);
+  });
+  return { html: out, inlinedCids };
+}
+
+/**
  * 清理邮件 HTML，解决 <style type="text/css"> 等块污染转换的问题：
  * 1. 移除 <style>/<script>/<head> 及注释（CSS 文本混入正文会导致转换失败/源码泄露）
  * 2. 去掉标签行首的缩进（Markdown 会把缩进的原始 HTML 行当作缩进代码块，导致表格显示为源码）
@@ -99,8 +136,8 @@ function normalizeHtmlBlock(html: string): string {
  */
 function cleanHtmlForMarkdown(html: string): string {
   let out = html;
-  // 移除 style / script / head 块（含内容）
-  out = out.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '');
+  // 移除 style / script / head 块（含内容；style 含未闭合的，防止全局样式注入）
+  out = stripStyleBlocks(out);
   out = out.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '');
   out = out.replace(/<head[^>]*>[\s\S]*?<\/head>/gi, '');
   // 移除 HTML 注释
@@ -214,7 +251,7 @@ interface ParsedAddress {
 /**
  * 健壮地解析收件人输入，兼容以下格式（Foxmail 风格）：
  * - a@b.com, c@d.com
- * - 姜<jiangy36@chinatelecom.cn>, 余帅<yujs2@chinatelecom.cn>
+ * - 张三<zhangsan@example.com>, 李四<lisi@example.com>
  * - "张三" <zhangsan@example.com>；李四<lisi@example.com>
  * 支持分隔符：英文逗号 , 中文逗号 ， 分号 ; 中文分号 ； 换行符 制表符（在尖括号/引号外才作为分隔符）
  * 兼容 Excel 两列复制：「姓名 TAB 邮箱」相邻两个条目自动配对为 姓名<邮箱>
@@ -994,7 +1031,22 @@ interface MailEntry {
   fm: Record<string, any>;
   unread: boolean;
   hasAttachment: boolean;
+  /** 附件文件名列表（用于高级搜索按附件名筛选） */
+  attachments: string[];
   date: Date;
+}
+
+/** 解析后的草稿（frontmatter + 正文 + 附件），供"编辑草稿/从草稿发送"共用 */
+interface DraftData {
+  account: MailAccount | null;
+  accountName: string;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  body: string;
+  attachments: Array<{ filename: string; content: Buffer; sourcePath?: string }>;
+  sourceFile: TFile | null;
 }
 
 /**
@@ -1027,6 +1079,16 @@ class MailFoxmailView extends ItemView {
   private searchInputEl!: HTMLInputElement;
   private accountSelectEl!: HTMLSelectElement;
   private foldersContainerEl!: HTMLElement;
+  private advPanelEl!: HTMLElement;
+  private advToggleEl!: HTMLElement;
+  private advOpen = false;
+  /** 高级搜索筛选条件 */
+  private advFilter = {
+    scope: 'folder' as 'folder' | 'account' | 'all',
+    from: '', to: '', subject: '', attach: '', body: '',
+    dateFrom: '', dateTo: '',
+    unreadOnly: false, attachOnly: false
+  };
 
   constructor(leaf: WorkspaceLeaf, plugin: MailPlugin) {
     super(leaf);
@@ -1104,13 +1166,22 @@ class MailFoxmailView extends ItemView {
     this.addToolbarButton(toolbar, 'mail-check', '标记', '切换已读/未读', () => this.doToggleRead());
     this.addToolbarButton(toolbar, 'trash', '删除', '删除当前邮件', () => this.doDelete());
 
-    // 搜索框
+    // 搜索框 + 高级搜索开关（并排）
     const searchWrap = toolbar.createDiv('foxmail-search');
     this.searchInputEl = searchWrap.createEl('input', { type: 'text', placeholder: '搜索邮件…', cls: 'foxmail-search-input' });
     this.searchInputEl.addEventListener('input', () => {
       this.searchQuery = this.searchInputEl.value.trim().toLowerCase();
       this.renderList();
     });
+    const advToggleBtn = searchWrap.createDiv('foxmail-advsearch-toggle');
+    this.advToggleEl = advToggleBtn;
+    advToggleBtn.setAttr('title', '高级搜索筛选（发件人/收件人/标题/附件名/时间区间）');
+    setIcon(advToggleBtn, 'search');
+    advToggleBtn.addEventListener('click', () => this.toggleAdvPanel());
+
+    // 高级搜索面板（位于工具栏下方，默认折叠）
+    this.advPanelEl = rightColumn.createDiv('foxmail-advsearch is-collapsed');
+    this.buildAdvPanel();
 
     // 邮件正文（阅读窗格）
     this.readerEl = rightColumn.createDiv('foxmail-reader');
@@ -1185,9 +1256,25 @@ class MailFoxmailView extends ItemView {
       // 邮件时间 = 收发时刻（写入时固化），与阅读/标记已读等文件修改无关
       const mailDate = this.extractMailDate(fm, file);
 
-      // 附件检测：frontmatter 的 atta 字段或正文的附件链接
+      // 附件检测：frontmatter 的 atta 字段或正文的附件链接；大附件未下载的邮件也视为有附件
       const content = await this.app.vault.cachedRead(file);
-      const hasAttachment = !!fm.atta || /## 附件/.test(content);
+      const hasAttachment = !!fm.atta || /## 附件/.test(content) || fm.largeAttachment === true;
+      // 附件文件名列表（atta 为逗号分隔路径，正文附件链接为 [name](path)，待下载大附件列在清单里）
+      const attachmentNames = new Set<string>();
+      if (fm.atta) {
+        for (const p of String(fm.atta).split(',')) {
+          const name = p.trim().split('/').pop();
+          if (name) attachmentNames.add(name);
+        }
+      }
+      if (fm.pendingAttachmentNames) {
+        for (const n of String(fm.pendingAttachmentNames).split(',')) {
+          if (n.trim()) attachmentNames.add(n.trim());
+        }
+      }
+      for (const m of content.matchAll(/^\s*[-*]\s*\[?([^\]\n]+?)\]?\(([^)]+)\)\s*$/gm)) {
+        attachmentNames.add(m[1].trim());
+      }
 
       entries.push({
         file,
@@ -1196,6 +1283,7 @@ class MailFoxmailView extends ItemView {
         fm,
         unread: fm.status === '未读',
         hasAttachment,
+        attachments: Array.from(attachmentNames),
         date: mailDate
       });
     }
@@ -1203,6 +1291,8 @@ class MailFoxmailView extends ItemView {
     // 按邮件收发时刻由新到旧排序（不受阅读/标记已读等文件修改影响）
     entries.sort((a, b) => b.date.getTime() - a.date.getTime());
     this.entries = entries;
+    // 笔记可能已被修改（如标记已读），正文文本缓存随之失效
+    this.bodyTextCache.clear();
 
     // 默认选中第一个账户的收件箱
     if (!this.selectedFolder) {
@@ -1255,6 +1345,80 @@ class MailFoxmailView extends ItemView {
     if (fromName) return fromName;
     // 兜底用文件创建时间（邮件落盘时刻 ≈ 收取时刻），而非修改时间
     return file.stat.ctime ? new Date(file.stat.ctime) : new Date(file.stat.mtime);
+  }
+
+  /** 高级搜索面板开关（关闭时清空所有搜索条件，避免列表被隐藏条件持续过滤） */
+  private toggleAdvPanel() {
+    this.advOpen = !this.advOpen;
+    this.advPanelEl.classList.toggle('is-collapsed', !this.advOpen);
+    if (this.advToggleEl) this.advToggleEl.classList.toggle('is-active', this.advOpen);
+    if (!this.advOpen) this.clearAdvFilter();
+  }
+
+  /** 构建高级搜索面板（输入项初始化自 this.advFilter） */
+  private buildAdvPanel() {
+    this.advPanelEl.empty();
+    const wrap = this.advPanelEl;
+
+    const mkText = (label: string, key: 'from' | 'to' | 'subject' | 'attach' | 'body') => {
+      const field = wrap.createDiv('foxmail-advsearch-field');
+      field.createSpan({ text: label, cls: 'foxmail-advsearch-label' });
+      const input = field.createEl('input', { type: 'text', placeholder: label, cls: 'foxmail-advsearch-input' });
+      input.value = this.advFilter[key];
+      input.addEventListener('input', () => { this.advFilter[key] = input.value.trim().toLowerCase(); this.renderList(); });
+    };
+    mkText('发件人', 'from');
+    mkText('收件人', 'to');
+    mkText('标题', 'subject');
+    mkText('附件名', 'attach');
+    mkText('正文', 'body');
+
+    const row2 = wrap.createDiv('foxmail-advsearch-row');
+    const dateField = row2.createDiv('foxmail-advsearch-field');
+    dateField.createSpan({ text: '起始日期', cls: 'foxmail-advsearch-label' });
+    const fromDate = dateField.createEl('input', { type: 'date', cls: 'foxmail-advsearch-input' });
+    fromDate.value = this.advFilter.dateFrom;
+    fromDate.addEventListener('input', () => { this.advFilter.dateFrom = fromDate.value; this.renderList(); });
+
+    const dateField2 = row2.createDiv('foxmail-advsearch-field');
+    dateField2.createSpan({ text: '截止日期', cls: 'foxmail-advsearch-label' });
+    const toDate = dateField2.createEl('input', { type: 'date', cls: 'foxmail-advsearch-input' });
+    toDate.value = this.advFilter.dateTo;
+    toDate.addEventListener('input', () => { this.advFilter.dateTo = toDate.value; this.renderList(); });
+
+    const scopeField = row2.createDiv('foxmail-advsearch-field');
+    scopeField.createSpan({ text: '范围', cls: 'foxmail-advsearch-label' });
+    const scopeSelect = scopeField.createEl('select', { cls: 'foxmail-advsearch-select' });
+    (['folder', 'account', 'all'] as const).forEach(val => {
+      const label = val === 'folder' ? '当前文件夹' : val === 'account' ? '当前账户' : '所有账户';
+      scopeSelect.createEl('option', { value: val, text: label });
+    });
+    scopeSelect.value = this.advFilter.scope;
+    scopeSelect.addEventListener('change', () => { this.advFilter.scope = scopeSelect.value as any; this.renderList(); });
+
+    const flagsRow = wrap.createDiv('foxmail-advsearch-flags');
+    const mkCheck = (label: string, key: 'unreadOnly' | 'attachOnly') => {
+      const lab = flagsRow.createEl('label', { cls: 'foxmail-advsearch-check' });
+      const cb = lab.createEl('input', { type: 'checkbox' });
+      cb.checked = this.advFilter[key];
+      lab.createSpan({ text: label });
+      cb.addEventListener('change', () => { this.advFilter[key] = cb.checked; this.renderList(); });
+    };
+    mkCheck('仅未读', 'unreadOnly');
+    mkCheck('仅有附件', 'attachOnly');
+
+    const clearBtn = flagsRow.createEl('button', { text: '清除筛选', cls: 'foxmail-advsearch-clear' });
+    clearBtn.addEventListener('click', () => this.clearAdvFilter());
+  }
+
+  /** 清除高级搜索条件并收起面板 */
+  private clearAdvFilter() {
+    this.advFilter = { scope: 'folder', from: '', to: '', subject: '', attach: '', body: '', dateFrom: '', dateTo: '', unreadOnly: false, attachOnly: false };
+    this.advOpen = false;
+    this.advPanelEl.classList.add('is-collapsed');
+    if (this.advToggleEl) this.advToggleEl.classList.remove('is-active');
+    this.buildAdvPanel();
+    this.renderList();
   }
 
   /** 顶部 A 区域：账号下拉 + 文件夹标签 */
@@ -1338,11 +1502,37 @@ class MailFoxmailView extends ItemView {
   }
 
   /** 中栏：邮件列表 */
-  private renderList() {
+  private renderToken = 0;
+  private bodyTextCache = new Map<string, string>();
+
+  /** 读取笔记正文的纯文本（去 frontmatter/HTML 标签/Markdown 语法），带缓存 */
+  private async bodyTextOf(entry: MailEntry): Promise<string> {
+    const cached = this.bodyTextCache.get(entry.file.path);
+    if (cached !== undefined) return cached;
+    let text = '';
+    try {
+      const raw = await this.app.vault.cachedRead(entry.file);
+      const body = raw.replace(/^---[\s\S]*?---\s*/, '');
+      text = body
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/[#>*_`~\[\]()!|-]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .toLowerCase();
+    } catch { text = ''; }
+    this.bodyTextCache.set(entry.file.path, text);
+    return text;
+  }
+
+  private async renderList() {
+    const token = ++this.renderToken;
     this.listEl.empty();
 
+    const adv = this.advFilter;
     let items = this.entries.filter(e => {
       if (!this.selectedFolder) return false;
+      if (adv.scope === 'all') return true;
+      if (adv.scope === 'account') return e.account === this.selectedFolder.account;
       return e.account === this.selectedFolder.account && e.folder === this.selectedFolder.folder;
     });
 
@@ -1352,6 +1542,37 @@ class MailFoxmailView extends ItemView {
         return hay.includes(this.searchQuery);
       });
     }
+
+    // 高级搜索筛选（发件人/收件人/标题/附件名/时间区间/未读/有附件）
+    if (adv.from) items = items.filter(e => String(e.fm.from || '').toLowerCase().includes(adv.from));
+    if (adv.to) items = items.filter(e => `${e.fm.to || ''} ${e.fm.cc || ''} ${e.fm.bcc || ''}`.toLowerCase().includes(adv.to));
+    if (adv.subject) items = items.filter(e => String(e.fm.subject || e.file.basename || '').toLowerCase().includes(adv.subject));
+    if (adv.attach) items = items.filter(e => e.attachments.some(n => n.toLowerCase().includes(adv.attach)));
+    if (adv.dateFrom) {
+      const d = new Date(`${adv.dateFrom}T00:00:00`);
+      if (!isNaN(d.getTime())) items = items.filter(e => e.date.getTime() >= d.getTime());
+    }
+    if (adv.dateTo) {
+      const d = new Date(`${adv.dateTo}T23:59:59`);
+      if (!isNaN(d.getTime())) items = items.filter(e => e.date.getTime() <= d.getTime());
+    }
+    if (adv.unreadOnly) items = items.filter(e => e.unread);
+    if (adv.attachOnly) items = items.filter(e => e.hasAttachment);
+
+    // 正文内容：惰性读取笔记正文纯文本并缓存（首次输入时批量读一次，之后命中缓存）
+    if (adv.body) {
+      const keep: MailEntry[] = [];
+      for (const e of items) {
+        if (token !== this.renderToken) return; // 已有更新的渲染请求，放弃本次
+        const text = await this.bodyTextOf(e);
+        if (text.includes(adv.body)) keep.push(e);
+      }
+      items = keep;
+      if (token !== this.renderToken) return;
+    }
+
+    // 是否有任何筛选条件生效（用于空态与状态栏提示）
+    const anyFilter = !!this.searchQuery || adv.scope !== 'folder' || !!adv.from || !!adv.to || !!adv.subject || !!adv.attach || !!adv.body || !!adv.dateFrom || !!adv.dateTo || adv.unreadOnly || adv.attachOnly;
 
     // 多选批量操作条（Ctrl+点击选中后出现）
     if (this.multiSelected.size > 0) {
@@ -1367,7 +1588,7 @@ class MailFoxmailView extends ItemView {
     }
 
     if (items.length === 0) {
-      this.listEl.createDiv({ text: this.searchQuery ? '没有匹配的邮件' : '没有邮件', cls: 'foxmail-empty-hint' });
+      this.listEl.createDiv({ text: anyFilter ? '没有匹配的邮件' : '没有邮件', cls: 'foxmail-empty-hint' });
     }
 
     for (const entry of items) {
@@ -1381,14 +1602,17 @@ class MailFoxmailView extends ItemView {
       const subject = String(entry.fm.subject || entry.file.basename || '无主题');
 
       const topLine = row.createDiv('foxmail-row-top');
-      topLine.createSpan({ text: sender, cls: 'foxmail-row-sender' });
+      const senderEl = topLine.createSpan({ cls: 'foxmail-row-sender' });
+      this.applyHighlight(senderEl, sender, [adv.from, this.searchQuery]);
       topLine.createSpan({ text: this.formatListDate(entry.date), cls: 'foxmail-row-date' });
 
       const bottomLine = row.createDiv('foxmail-row-bottom');
       if (entry.hasAttachment) {
-        bottomLine.createSpan({ text: '📎', cls: 'foxmail-row-clip' });
+        const clipHit = adv.attach && entry.attachments.some(n => n.toLowerCase().includes(adv.attach));
+        bottomLine.createSpan({ text: '📎', cls: `foxmail-row-clip${clipHit ? ' foxmail-hit' : ''}` });
       }
-      bottomLine.createSpan({ text: subject, cls: 'foxmail-row-subject' });
+      const subjectEl = bottomLine.createSpan({ cls: 'foxmail-row-subject' });
+      this.applyHighlight(subjectEl, subject, [adv.subject, this.searchQuery]);
 
       row.addEventListener('click', (e: MouseEvent) => {
         // Ctrl/Cmd+点击：切换多选（不触发预览）
@@ -1407,7 +1631,8 @@ class MailFoxmailView extends ItemView {
       });
 
       row.addEventListener('dblclick', () => {
-        this.openFileInLeaf(entry.file);
+        if (entry.folder === 'draft') this.doEditDraft();
+        else this.openFileInLeaf(entry.file);
       });
 
       // 右键上下文菜单（回复/转发等）
@@ -1419,7 +1644,7 @@ class MailFoxmailView extends ItemView {
 
     // 状态栏
     const unread = items.filter(i => i.unread).length;
-    this.statusEl.setText(`共 ${items.length} 封邮件，${unread} 封未读${this.searchQuery ? '（已过滤）' : ''}`);
+    this.statusEl.setText(`共 ${items.length} 封邮件，${unread} 封未读${anyFilter ? '（已筛选）' : ''}`);
   }
 
   /** 从 from/to 字段提取显示名（Foxmail 列表只显示姓名） */
@@ -1430,6 +1655,72 @@ class MailFoxmailView extends ItemView {
     if (first && first.name) return first.name + (parsed.length > 1 ? ` 等${parsed.length}人` : '');
     if (first) return first.email;
     return raw;
+  }
+
+  /** 在已创建的 span 内高亮命中的关键词（大小写不敏感，多个词取最早出现的片段） */
+  private applyHighlight(el: HTMLElement, text: string, terms: string[]) {
+    const hits = terms.filter(t => !!t && text.toLowerCase().includes(t.toLowerCase()));
+    if (hits.length === 0) { el.setText(text); return; }
+    const lower = text.toLowerCase();
+    let i = 0;
+    while (i < text.length) {
+      let best = -1;
+      let bestLen = 0;
+      for (const t of hits) {
+        const tl = t.toLowerCase();
+        const idx = lower.indexOf(tl, i);
+        if (idx >= 0 && (best < 0 || idx < best)) { best = idx; bestLen = tl.length; }
+      }
+      if (best < 0) break;
+      if (best > i) el.createSpan({ text: text.slice(i, best) });
+      el.createSpan({ text: text.slice(best, best + bestLen), cls: 'foxmail-hit' });
+      i = best + bestLen;
+    }
+    if (i < text.length) el.createSpan({ text: text.slice(i) });
+  }
+
+  /** 在文档正文 DOM 中高亮命中的搜索条件：遍历文本节点，命中词包一层 span（避免破坏链接等结构） */
+  private highlightTermsIn(root: HTMLElement) {
+    const terms = [this.searchQuery, this.advFilter.from, this.advFilter.to, this.advFilter.subject, this.advFilter.attach, this.advFilter.body]
+      .filter(t => !!t && String(t).trim().length > 0) as string[];
+    if (terms.length === 0) return;
+    const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode: (node: Text) => {
+        const parent = node.parentElement;
+        if (!parent) return NodeFilter.FILTER_REJECT;
+        // 已高亮节点、样式脚本、附件链接内部不动，避免重复包裹或破坏链接
+        if (parent.closest('.foxmail-hit') || parent.closest('script, style, a')) return NodeFilter.FILTER_REJECT;
+        return terms.some(t => (node.textContent || '').toLowerCase().includes(t.toLowerCase()))
+          ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+      }
+    });
+    const targets: Text[] = [];
+    let cur: Node | null;
+    while ((cur = walk.nextNode())) targets.push(cur as Text);
+    for (const tn of targets) {
+      const text = tn.textContent || '';
+      const lower = text.toLowerCase();
+      const frag = document.createDocumentFragment();
+      let i = 0;
+      while (i < text.length) {
+        let best = -1;
+        let bestLen = 0;
+        for (const t of terms) {
+          const tl = t.toLowerCase();
+          const idx = lower.indexOf(tl, i);
+          if (idx >= 0 && (best < 0 || idx < best)) { best = idx; bestLen = tl.length; }
+        }
+        if (best < 0) break;
+        if (best > i) frag.appendChild(document.createTextNode(text.slice(i, best)));
+        const hit = document.createElement('span');
+        hit.className = 'foxmail-hit';
+        hit.textContent = text.slice(best, best + bestLen);
+        frag.appendChild(hit);
+        i = best + bestLen;
+      }
+      if (i < text.length) frag.appendChild(document.createTextNode(text.slice(i)));
+      tn.parentNode?.replaceChild(frag, tn);
+    }
   }
 
   /** Foxmail 日期格式：今天显示时间，今年显示 MM-DD，更早显示 YYYY-MM-DD */
@@ -1460,20 +1751,22 @@ class MailFoxmailView extends ItemView {
     if (this.metaCollapsed) header.addClass('is-collapsed');
 
     const subjectLine = header.createDiv('foxmail-reader-subject-line');
-    subjectLine.createDiv({ text: String(entry.fm.subject || entry.file.basename || '无主题'), cls: 'foxmail-reader-subject' });
+    const subjectEl = subjectLine.createDiv({ cls: 'foxmail-reader-subject' });
+    this.applyHighlight(subjectEl, String(entry.fm.subject || entry.file.basename || '无主题'), [this.advFilter.subject, this.searchQuery]);
     const toggleBtn = subjectLine.createSpan({ cls: 'foxmail-reader-meta-toggle', attr: { title: this.metaCollapsed ? '展开邮件头信息' : '折叠邮件头信息' } });
     setIcon(toggleBtn, this.metaCollapsed ? 'chevron-down' : 'chevron-up');
 
     const metaGrid = header.createDiv('foxmail-reader-meta');
-    const addMeta = (label: string, value: string) => {
+    const addMeta = (label: string, value: string, terms: string[] = []) => {
       if (!value) return;
       const line = metaGrid.createDiv('foxmail-reader-meta-line');
       line.createSpan({ text: `${label}: `, cls: 'foxmail-meta-label' });
-      line.createSpan({ text: value, cls: 'foxmail-meta-value' });
+      const valueEl = line.createSpan({ cls: 'foxmail-meta-value' });
+      this.applyHighlight(valueEl, value, terms);
     };
-    if (entry.folder !== 'sent') addMeta('发件人', String(entry.fm.from || ''));
-    addMeta('收件人', String(entry.fm.to || ''));
-    if (entry.fm.cc) addMeta('抄送', String(entry.fm.cc));
+    if (entry.folder !== 'sent') addMeta('发件人', String(entry.fm.from || ''), [this.advFilter.from, this.searchQuery]);
+    addMeta('收件人', String(entry.fm.to || ''), [this.advFilter.to, this.searchQuery]);
+    if (entry.fm.cc) addMeta('抄送', String(entry.fm.cc), [this.advFilter.to, this.searchQuery]);
     addMeta('时间', String(entry.fm.created || ''));
     if (entry.fm.account) addMeta('账户', String(entry.fm.account));
 
@@ -1509,16 +1802,25 @@ class MailFoxmailView extends ItemView {
       b.addEventListener('click', cb);
       return b;
     };
-    if (entry.folder === 'inbox') {
-      mkBtn('回复', () => this.doReply());
-      mkBtn('回复全部', () => this.doReplyAll());
+    if (entry.folder === 'draft') {
+      mkBtn('发送', () => this.doSendDraft());
+      mkBtn('编辑草稿', () => this.doEditDraft());
+    } else {
+      if (entry.folder === 'inbox') {
+        mkBtn('回复', () => this.doReply());
+        mkBtn('回复全部', () => this.doReplyAll());
+      }
+      mkBtn('转发', () => this.doForward());
+      mkBtn('作为附件转发', () => this.doForwardAsAttachment());
+      if (entry.folder === 'inbox') {
+        mkBtn('标记垃圾邮件', () => this.doMarkSpam());
+      }
+      // 大附件未下载的邮件：提供补下载入口
+      if (entry.fm.largeAttachment === true) {
+        mkBtn('下载大附件', () => this.doDownloadLargeAttachment(entry));
+      }
+      mkBtn(entry.unread ? '标记未读' : '标记已读', () => this.doToggleRead());
     }
-    mkBtn('转发', () => this.doForward());
-    mkBtn('作为附件转发', () => this.doForwardAsAttachment());
-    if (entry.folder === 'inbox') {
-      mkBtn('标记垃圾邮件', () => this.doMarkSpam());
-    }
-    mkBtn(entry.unread ? '标记未读' : '标记已读', () => this.doToggleRead());
     mkBtn('打开笔记', () => this.openFileInLeaf(entry.file));
 
     // 阅读窗格邮件头右键菜单（与列表菜单一致）
@@ -1556,6 +1858,15 @@ class MailFoxmailView extends ItemView {
           // HTML 内容：使用 DOMParser 解析并提取 body 内容
           let htmlContent = body.substring(htmlStartMatch.index);
           
+          // 尾部的 Markdown 附件清单需要分离出来单独渲染，
+          // 否则会被 DOMParser 当作 HTML 纯文本，显示成 "## 附件 - [文件名](路径)" 源码
+          let attachmentsMd = '';
+          const attSectionMatch = htmlContent.match(/\n##\s*附件\s*\n[\s\S]*$/);
+          if (attSectionMatch && attSectionMatch.index !== undefined) {
+            attachmentsMd = htmlContent.slice(attSectionMatch.index).trim();
+            htmlContent = htmlContent.slice(0, attSectionMatch.index);
+          }
+          
           // 使用 DOMParser 解析 HTML（比正则更可靠，能处理格式不正确的 HTML）
           const parser = new DOMParser();
           const doc = parser.parseFromString(htmlContent, 'text/html');
@@ -1589,10 +1900,23 @@ class MailFoxmailView extends ItemView {
           // 提取 body 的 style 属性（如果有的话）
           const bodyStyle = doc.body.getAttribute('style') || '';
           
+          // 安全清理（DOM 级）：移除 script/style/link/meta/base/iframe/object/embed，
+          // 邮件里的 <style> 常含 body/html 全局选择器，直接注入会污染整个 Obsidian 的字体与样式
+          doc.body.querySelectorAll('script, style, link, meta, base, iframe, object, embed').forEach(el => el.remove());
+          doc.body.querySelectorAll('*').forEach(el => {
+            Array.from(el.attributes).forEach(attr => {
+              if (/^on/i.test(attr.name)) {
+                el.removeAttribute(attr.name);
+              } else if ((attr.name === 'href' || attr.name === 'src') && /^\s*javascript:/i.test(attr.value)) {
+                el.removeAttribute(attr.name);
+              }
+            });
+          });
+          
           // 提取 body 的 innerHTML
           const bodyContent = doc.body.innerHTML;
           
-          // 安全清理：移除 script 标签和内联事件处理器
+          // 兜底：再按文本移除残留的 script 与内联事件处理器
           const sanitized = bodyContent
             .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
             .replace(/\son\w+\s*=\s*"[^"]*"/gi, '')
@@ -1647,10 +1971,19 @@ class MailFoxmailView extends ItemView {
             styleEl.textContent = scopedCss;
             contentEl.insertBefore(styleEl, contentEl.firstChild);
           }
+          
+          // 附件清单按 Markdown 渲染为可点击链接（点击由上方委托处理器解析打开）
+          if (attachmentsMd) {
+            const attEl = contentEl.createDiv('obmail-attachments-section');
+            await MarkdownRenderer.render(this.app, attachmentsMd, attEl, entry.file.path, this);
+          }
         } else {
           // Markdown 内容：使用 MarkdownRenderer 渲染
           await MarkdownRenderer.render(this.app, body, contentEl, entry.file.path, this);
         }
+
+        // 文档正文中高亮命中的搜索条件（搜索词/发件人/收件人/标题/附件名/正文内容）
+        this.highlightTermsIn(contentEl);
       } catch (err) {
         console.error('渲染邮件正文失败:', err);
         contentEl.setText('渲染失败');
@@ -1780,22 +2113,34 @@ class MailFoxmailView extends ItemView {
   /** 邮件右键上下文菜单（列表行与阅读窗格共用），动作直接作用于指定条目 */
   private openEntryMenu(e: MouseEvent, entry: MailEntry) {
     const menu = new Menu();
-    if (entry.folder === 'inbox') {
-      menu.addItem(item => item.setTitle('回复').setIcon('reply').onClick(() => replyToEmail(this.plugin, entry.file)));
-      menu.addItem(item => item.setTitle('回复全部').setIcon('reply-all').onClick(() => replyAllEmail(this.plugin, entry.file)));
+    if (entry.folder === 'draft') {
+      menu.addItem(item => item.setTitle('发送草稿').setIcon('send').onClick(() => this.doSendDraft()));
+      menu.addItem(item => item.setTitle('编辑草稿').setIcon('pen-line').onClick(() => this.doEditDraft()));
+      menu.addSeparator();
+    } else {
+      if (entry.folder === 'inbox') {
+        menu.addItem(item => item.setTitle('回复').setIcon('reply').onClick(() => replyToEmail(this.plugin, entry.file)));
+        menu.addItem(item => item.setTitle('回复全部').setIcon('reply-all').onClick(() => replyAllEmail(this.plugin, entry.file)));
+      }
+      menu.addItem(item => item.setTitle('转发').setIcon('forward').onClick(() => forwardEmail(this.plugin, entry.file)));
+      menu.addItem(item => item.setTitle('作为附件转发').setIcon('paperclip').onClick(() => forwardEmailAsAttachment(this.plugin, entry.file)));
+      menu.addSeparator();
     }
-    menu.addItem(item => item.setTitle('转发').setIcon('forward').onClick(() => forwardEmail(this.plugin, entry.file)));
-    menu.addItem(item => item.setTitle('作为附件转发').setIcon('paperclip').onClick(() => forwardEmailAsAttachment(this.plugin, entry.file)));
-    menu.addSeparator();
-    menu.addItem(item => item.setTitle(entry.unread ? '标记已读' : '标记未读').setIcon('mail-check').onClick(() => {
-      this.selectedEntry = entry;
-      this.doToggleRead();
-    }));
-    if (entry.folder === 'inbox') {
-      menu.addItem(item => item.setTitle('标记垃圾邮件').setIcon('shield-alert').onClick(() => {
+    if (entry.folder !== 'draft') {
+      menu.addItem(item => item.setTitle(entry.unread ? '标记已读' : '标记未读').setIcon('mail-check').onClick(() => {
         this.selectedEntry = entry;
-        this.doMarkSpam();
+        this.doToggleRead();
       }));
+      // 大附件未下载：右键也可补下载
+      if (entry.folder === 'inbox' && entry.fm.largeAttachment === true) {
+        menu.addItem(item => item.setTitle('下载大附件').setIcon('package').onClick(() => this.doDownloadLargeAttachment(entry)));
+      }
+      if (entry.folder === 'inbox') {
+        menu.addItem(item => item.setTitle('标记垃圾邮件').setIcon('shield-alert').onClick(() => {
+          this.selectedEntry = entry;
+          this.doMarkSpam();
+        }));
+      }
     }
     menu.addItem(item => item.setTitle('删除邮件').setIcon('trash').onClick(() => {
       this.selectedEntry = entry;
@@ -1834,6 +2179,31 @@ class MailFoxmailView extends ItemView {
     if (entry) forwardEmailAsAttachment(this.plugin, entry.file);
   }
 
+  private doSendDraft() {
+    const entry = this.requireSelection();
+    if (!entry || entry.folder !== 'draft') return;
+    new ConfirmModal(
+      this.app,
+      `确定立即发送草稿「${entry.fm.subject || entry.file.basename}」吗？\n收件人：${entry.fm.to || '（无）'}`,
+      async () => {
+        try {
+          await this.plugin.sendDraftFile(entry.file);
+          this.selectedEntry = null;
+          await this.refresh();
+        } catch (err) {
+          console.error('发送草稿失败:', err);
+        }
+      },
+      () => {}
+    ).open();
+  }
+
+  private doEditDraft() {
+    const entry = this.requireSelection();
+    if (!entry || entry.folder !== 'draft') return;
+    this.plugin.openDraftInCompose(entry.file);
+  }
+
   private doMarkSpam() {
     const entry = this.requireSelection();
     if (!entry) return;
@@ -1847,6 +2217,22 @@ class MailFoxmailView extends ItemView {
       },
       () => {}
     ).open();
+  }
+
+  /** 补下载大附件（仅正文收取的邮件）：整封取回 → 附件落盘 → 原地更新笔记 */
+  private doDownloadLargeAttachment(entry: MailEntry) {
+    (async () => {
+      try {
+        const n = await this.plugin.downloadLargeAttachmentForNote(entry.file);
+        if (n > 0) {
+          this.selectedEntry = null;
+          await this.refresh();
+        }
+      } catch (err) {
+        console.error('补下载大附件失败:', err);
+        new Notice(`下载大附件失败：${(err as Error)?.message || err}`);
+      }
+    })();
   }
 
   private doToggleRead() {
@@ -2177,7 +2563,7 @@ class ObMailComposeView extends ItemView {
   private sending = false;
 
   /** 当前附件（初始 + 用户添加） */
-  private attachments: Array<{ filename: string; content: Buffer }> = [];
+  private attachments: Array<{ filename: string; content: Buffer; sourcePath?: string }> = [];
   /** 来源邮件（回复/转发的原邮件） */
   sourceFile: TFile | null = null;
   /** 关联的草稿文件（从草稿打开时），保存时更新而非新建 */
@@ -2269,13 +2655,25 @@ class ObMailComposeView extends ItemView {
     }
     this.bodyArea.addEventListener('input', () => this.markDirty());
 
+    // 从 Excel / 网页复制的表格粘贴时自动转为 Markdown 表格（TSV 或 HTML 表格），保证发送时原样还原
+    this.bodyArea.addEventListener('paste', (e: ClipboardEvent) => {
+      const md = this.convertPastedTable(e.clipboardData);
+      if (!md) return;
+      e.preventDefault();
+      const start = this.bodyArea.selectionStart ?? this.bodyArea.value.length;
+      const end = this.bodyArea.selectionEnd ?? start;
+      this.bodyArea.value = this.bodyArea.value.slice(0, start) + md + this.bodyArea.value.slice(end);
+      this.bodyArea.selectionStart = this.bodyArea.selectionEnd = start + md.length;
+      this.markDirty();
+    });
+
     this.updateTitle();
   }
 
   /** 初始化写信内容（由 openComposeView 调用） */
   initCompose(
     data: { accountId?: string; to?: string; cc?: string; bcc?: string; subject?: string; content?: string },
-    attachments: Array<{ filename: string; content: Buffer }> = [],
+    attachments: Array<{ filename: string; content: Buffer; sourcePath?: string }> = [],
     sourceFile: TFile | null = null,
     draftFile: TFile | null = null
   ) {
@@ -2496,7 +2894,7 @@ class ObMailComposeView extends ItemView {
     }, 1200);
 
     try {
-      await this.plugin.sendEmail(form.account, form.to, form.subject, form.body, this.attachments, form.cc, form.bcc, this.sourceFile || undefined);
+      await this.plugin.sendEmail(form.account, form.to, form.subject, form.body, this.attachments, form.cc, form.bcc, this.sourceFile || undefined, this.draftFile || undefined);
       window.clearTimeout(stageTimer);
       this.dirty = false;
       progress.close();
@@ -2514,11 +2912,40 @@ class ObMailComposeView extends ItemView {
     }
   }
 
-  /** 保存草稿（若从草稿打开则更新原文件） */
+  /** 保存草稿（若从草稿打开则更新原文件；新建时回填 draftFile，避免重复保存产生多份草稿） */
+  /** 粘贴内容是否为表格（Excel 复制的 TSV 或网页复制的 HTML 表格）；是则转为 Markdown 管道表格 */
+  private convertPastedTable(cd: DataTransfer | null): string | null {
+    if (!cd) return null;
+    const html = cd.getData('text/html');
+    if (html && /<table[\s>]/i.test(html)) {
+      const out = htmlTablesToMarkdown(html).trim();
+      return out ? out + '\n' : null;
+    }
+    const text = cd.getData('text/plain');
+    if (text && text.includes('\t')) {
+      const lines = text.replace(/\r/g, '').split('\n').map(l => l.trim()).filter(l => l.length > 0);
+      if (lines.length < 2) return null;
+      const cols = lines.map(l => l.split('\t').length);
+      // 要求每行至少 2 列且列数一致，避免误伤普通带制表符的文本
+      if (cols.some(c => c < 2) || new Set(cols).size !== 1) return null;
+      const rows = lines.map(l => l.split('\t'));
+      const md = ['| ' + rows[0].join(' | ') + ' |', '| ' + rows[0].map(() => '---').join(' | ') + ' |'];
+      for (let i = 1; i < rows.length; i++) md.push('| ' + rows[i].join(' | ') + ' |');
+      return md.join('\n') + '\n';
+    }
+    return null;
+  }
+
   async saveCurrentDraft() {
     const form = this.collectForm();
     if (!form) throw new Error('地址格式无效');
-    await this.plugin.saveDraft(form.account, form.to, form.subject, form.body, this.attachments, form.cc, form.bcc, this.sourceFile || undefined, this.draftFile || undefined);
+    const result = await this.plugin.saveDraft(form.account, form.to, form.subject, form.body, this.attachments, form.cc, form.bcc, this.sourceFile || undefined, this.draftFile || undefined);
+    this.draftFile = result.file;
+    // 回填附件在 Vault 中的路径，发送时据此把附件移动到已发送目录（而非重复写盘）
+    for (const att of this.attachments) {
+      const saved = result.savedAttachments.find(s => s.filename === att.filename);
+      if (saved) att.sourcePath = saved.savedPath;
+    }
     this.dirty = false;
   }
 
@@ -2748,6 +3175,19 @@ export default class MailPlugin extends Plugin {
     });
 
     this.addCommand({
+      id: 'repair-cid-images',
+      name: '修复笔记中的内联图片（cid: 引用）',
+      callback: async () => {
+        const result = await this.repairCidImagesInNotes();
+        if (result.scanned === 0) {
+          new Notice('没有发现包含 cid: 内联引用的邮件笔记');
+        } else {
+          new Notice(`内联图片修复完成：扫描 ${result.scanned} 篇，成功修复 ${result.fixed} 篇（失败 ${result.failed} 篇可在日志查看）`);
+        }
+      }
+    });
+
+    this.addCommand({
       id: 'reconcile-fetched-ids',
       name: '修复去重记录（校对已收取列表与已保存邮件）',
       callback: async () => {
@@ -2757,6 +3197,24 @@ export default class MailPlugin extends Plugin {
         } else {
           new Notice(`已清理 ${removed} 条"标记为已收取但文件不存在"的记录；再次收取时这些邮件将重新下载`);
         }
+      }
+    });
+
+    this.addCommand({
+      id: 'repair-mail-note-styles',
+      name: '修复邮件笔记样式污染（移除全局 style 块）',
+      callback: () => {
+        new ConfirmModal(
+          this.app,
+          '将扫描所有邮件笔记，移除正文中的 <style> 样式块（含未闭合的）。\n只移除样式块，正文文字与附件清单保持不变，不删除任何文件。\n用于修复旧版收取的邮件导致 Obsidian 全局字体被改变的问题。是否继续？',
+          async () => {
+            const { scanned, fixed } = await this.repairMailNoteStyles();
+            new Notice(fixed > 0
+              ? `样式修复完成：共扫描 ${scanned} 封邮件笔记，清理 ${fixed} 封中的全局样式块`
+              : `共扫描 ${scanned} 封邮件笔记，没有发现需要清理的样式块`);
+          },
+          () => {}
+        ).open();
       }
     });
 
@@ -2833,7 +3291,7 @@ export default class MailPlugin extends Plugin {
   /** 在新标签页中打开写信视图（所有发件入口统一走这里） */
   async openComposeView(
     initialData: { accountId?: string; to?: string; cc?: string; bcc?: string; subject?: string; content?: string } = {},
-    attachments: Array<{ filename: string; content: Buffer }> = [],
+    attachments: Array<{ filename: string; content: Buffer; sourcePath?: string }> = [],
     sourceFile: TFile | null = null,
     draftFile: TFile | null = null
   ): Promise<ObMailComposeView | null> {
@@ -3163,7 +3621,7 @@ export default class MailPlugin extends Plugin {
               };
 
               // 解析并入库（完整下载与"仅正文"下载共用）：contentOnly=true 表示只收了正文、未含附件
-              const runParseAndSave = async (emailBuffer: Buffer, uid: number, contentOnly: boolean): Promise<void> => {
+              const runParseAndSave = async (emailBuffer: Buffer, uid: number, contentOnly: boolean, pendingLargeAtt?: Array<{ name: string; type: string; size: number }>): Promise<void> => {
                 try {
                   console.log(`解析 UID ${uid} 邮件前的buffer长度:`, emailBuffer.length, contentOnly ? '（仅正文，跳过大附件）' : '');
                   const parsed = await mailparser.simpleParser(emailBuffer, {
@@ -3206,7 +3664,8 @@ export default class MailPlugin extends Plugin {
                   if (attachments.length > 0) {
                     savedAttachments = await plugin.saveAttachments(account, parsed, attachments);
                   }
-                  const markdownContent = await plugin.createMarkdownContent(account, parsed, attachments, emailStatus, savedAttachments);
+                  // 仅正文模式：附件元数据写入 frontmatter 供展示与后续补下载；uid 供「下载大附件」按 UID 定位
+                  const markdownContent = await plugin.createMarkdownContent(account, parsed, attachments, emailStatus, savedAttachments, contentOnly ? pendingLargeAtt : undefined, uid);
                   await plugin.saveEmailToFile(account, parsed, markdownContent);
 
                   const extractEmail = (str: string) => {
@@ -3313,8 +3772,10 @@ export default class MailPlugin extends Plugin {
                 return valid.sort((a, b) => b.size - a.size)[0].section;
               };
 
-              // 收集附件段（非正文文本段）的文件名/类型/大小，用于"正文取不到"时的占位笔记说明
-              const collectAttachmentParts = (node: any, out: Array<{ name: string; type: string; size: number }>) => {
+              // 收集非正文段，按大小拆分：小段（≤2MB，多为 cid: 内联图、正文渲染必需）在"仅正文"模式下仍补取；
+              // 大段只记元数据（pending），避免超大邮件触发服务器限流
+              const SMALL_PART_MAX_BYTES = 2 * 1024 * 1024;
+              const collectPartSections = (node: any, smallOut: any[], largeOut: any[]) => {
                 if (!Array.isArray(node)) return;
                 const head = node[0];
                 if (head && typeof head === 'object' && !Array.isArray(head)) {
@@ -3325,19 +3786,18 @@ export default class MailPlugin extends Plugin {
                   const dispParams = (head.disposition && head.disposition.params) || {};
                   const dispType = String((head.disposition && head.disposition.type) || '').toLowerCase();
                   const name = dispParams.filename || params.name || '';
-                  if (!isBodyText && (name || dispType === 'attachment')) {
-                    out.push({
-                      name: name || `${type}/${subtype}`,
-                      type: `${type}/${subtype}`,
-                      size: Number(head.size) || 0
-                    });
+                  if (!isBodyText && (name || dispType === 'attachment') && head.partID) {
+                    const size = Number(head.size) || 0;
+                    const item = { name: name || `${type}/${subtype}`, type: `${type}/${subtype}`, size, section: String(head.partID) };
+                    if (size > 0 && size <= SMALL_PART_MAX_BYTES) smallOut.push(item);
+                    else largeOut.push(item);
                   }
                   if (type === 'message' && subtype === 'rfc822' && Array.isArray(head.body)) {
-                    collectAttachmentParts(head.body, out);
+                    collectPartSections(head.body, smallOut, largeOut);
                   }
                 }
                 for (let i = 1; i < node.length; i++) {
-                  if (Array.isArray(node[i])) collectAttachmentParts(node[i], out);
+                  if (Array.isArray(node[i])) collectPartSections(node[i], smallOut, largeOut);
                 }
               };
 
@@ -3370,6 +3830,40 @@ export default class MailPlugin extends Plugin {
                 if (mimeHeaders.length === 0) mimeHeaders.push('Content-Type: text/plain; charset=utf-8');
                 const head = idHeaders.concat(mimeHeaders).join('\r\n');
                 return Buffer.concat([Buffer.from(head + '\r\n\r\n', 'binary'), bodyBuf]);
+              };
+
+              // 合成多段邮件：顶层身份头 + 指定 Content-Type: multipart/mixed，各段保留自己的 MIME 头（含 Content-ID/Disposition），
+              // 供 mailparser 解析出 attachments（含 cid: 内联图），使 inlineCidImages 能替换正文引用
+              const buildSyntheticMessage = (headerBuf: Buffer, sections: Array<{ mime: Buffer; body: Buffer }>): Buffer => {
+                const KEEP = new Set(['from', 'to', 'cc', 'bcc', 'subject', 'date', 'message-id', 'reply-to', 'in-reply-to', 'references', 'sender']);
+                const idHeaders = splitHeaders(headerBuf).filter(h => KEEP.has(h.name)).map(h => h.raw);
+                const boundary = `----=_obmail_synth_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+                const partOf = (s: { mime: Buffer; body: Buffer }): Buffer => {
+                  const hs = splitHeaders(s.mime);
+                  const ct = hs.find(h => h.name === 'content-type');
+                  const cte = hs.find(h => h.name === 'content-transfer-encoding');
+                  const cid = hs.find(h => h.name === 'content-id');
+                  const cd = hs.find(h => h.name === 'content-disposition');
+                  const lines: string[] = [];
+                  lines.push(ct ? ct.raw : 'Content-Type: application/octet-stream');
+                  if (cte) lines.push(cte.raw);
+                  if (cid) lines.push(cid.raw);
+                  if (cd) lines.push(cd.raw);
+                  return Buffer.concat([
+                    Buffer.from(lines.join('\r\n') + '\r\n\r\n', 'binary'),
+                    s.body,
+                    Buffer.from(`\r\n--${boundary}`, 'binary')
+                  ]);
+                };
+                const head = idHeaders.join('\r\n') +
+                  '\r\nMIME-Version: 1.0' +
+                  `\r\nContent-Type: multipart/mixed; boundary="${boundary}"`;
+                const parts: Buffer[] = [Buffer.from(head + '\r\n\r\n--' + boundary + '\r\n', 'binary')];
+                for (let i = 0; i < sections.length; i++) {
+                  parts.push(partOf(sections[i]));
+                }
+                parts.push(Buffer.from('--' + boundary + '--\r\n', 'binary'));
+                return Buffer.concat(parts);
               };
 
               // 仅取正文（跳过大附件）：先取 BODYSTRUCTURE+HEADER 定位正文段，再只取该段 MIME 头与内容
@@ -3408,11 +3902,16 @@ export default class MailPlugin extends Plugin {
                     return;
                   }
 
+                  // 从 BODYSTRUCTURE 收集非正文段：小段（≤2MB，如 cid: 内联图）随后补取，大段只记元数据
+                  const smallParts: Array<{ name: string; type: string; size: number; section: string }> = [];
+                  const atts: Array<{ name: string; type: string; size: number }> = [];
+                  collectPartSections(struct, smallParts, atts);
+                  console.log(`UID ${uid} 补取的小附件段:`, smallParts.map(a => `${a.name}(${(a.size / 1024 / 1024).toFixed(2)}MB)`).join(' | ') || '(无)');
+                  console.log(`UID ${uid} 跳过的附件:`, atts.map(a => `${a.name}(${(a.size / 1024 / 1024).toFixed(2)}MB)`).join(' | ') || '(无)');
+
                   // 兜底：结构里确实没有可取的正文段（例如整封都是附件）时，仍保存一条占位笔记，
                   // 记录主题/发件人/日期与附件清单。否则这封邮件既看不见，又会每次同步被反复重试。
                   const saveStubNote = async (reason: string) => {
-                    const atts: Array<{ name: string; type: string; size: number }> = [];
-                    collectAttachmentParts(struct, atts);
                     const lines = [
                       '（这封邮件体积较大，自动收取时未能提取正文，已跳过大附件下载。）',
                       `原因：${reason}`
@@ -3428,7 +3927,7 @@ export default class MailPlugin extends Plugin {
                     const mime = Buffer.from('Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n', 'binary');
                     const synthetic = buildSinglePartMessage(headerBuf, mime, Buffer.from(lines.join('\n'), 'utf8'));
                     received = true;
-                    tasks.push(runParseAndSave(synthetic, uid, true));
+                    tasks.push(runParseAndSave(synthetic, uid, true, atts));
                     await finish();
                   };
                   // 诊断：打印正文候选段（避免结构解析出错时无从下手）
@@ -3441,7 +3940,10 @@ export default class MailPlugin extends Plugin {
                     await saveStubNote('结构中未找到 text/plain 或 text/html 正文段');
                     return;
                   }
-                  const s2 = await imapFetch(client, uid, { bodies: [`${sec}.MIME`, sec] });
+                  // 一次 FETCH 同时取正文段与小附件段（各自的 MIME 头 + 原始字节）
+                  const fetchKeys: string[] = [`${sec}.MIME`, sec];
+                  for (const sp of smallParts) { fetchKeys.push(`${sp.section}.MIME`, sp.section); }
+                  const s2 = await imapFetch(client, uid, { bodies: fetchKeys });
                   const mimeBuf: Buffer = s2.bodies[`${sec}.MIME`] || Buffer.alloc(0);
                   const bodyBuf: Buffer = s2.bodies[sec] || Buffer.alloc(0);
                   if (bodyBuf.length === 0) {
@@ -3449,9 +3951,15 @@ export default class MailPlugin extends Plugin {
                     await saveStubNote(`正文段 ${sec} 内容为空`);
                     return;
                   }
-                  const synthetic = buildSinglePartMessage(headerBuf, mimeBuf, bodyBuf);
+                  // 小附件段（cid: 内联图等）拼接成 multipart/mixed，mailparser 会将其解析为 attachments，
+                  // 之后 inlineCidImages 才能把正文里的 cid: 引用替换为 data URI
+                  const synthSections: Array<{ mime: Buffer; body: Buffer }> = [{ mime: mimeBuf, body: bodyBuf }];
+                  for (const sp of smallParts) {
+                    synthSections.push({ mime: s2.bodies[`${sp.section}.MIME`] || Buffer.alloc(0), body: s2.bodies[sp.section] || Buffer.alloc(0) });
+                  }
+                  const synthetic = buildSyntheticMessage(headerBuf, synthSections);
                   received = true;
-                  tasks.push(runParseAndSave(synthetic, uid, true));
+                  tasks.push(runParseAndSave(synthetic, uid, true, atts));
                   await finish();
                 })().catch(err => finish(err));
               };
@@ -3848,8 +4356,19 @@ export default class MailPlugin extends Plugin {
                   try {
                     const parsed = await mailparser.simpleParser(emailBuffer, { skipImageLinks: true, defaultCharset: 'utf-8' });
                     const messageId = parsed.messageId ? parsed.messageId.replace(/[<>]/g, '') : '';
-                    if (messageId && fetchedIds.includes(messageId)) return; // 已存在，直接视为完成
+                    // 定位已有笔记（仅正文收取的邮件已标记收取、笔记已存在）
+                    const noteFile = messageId ? plugin.findMailNoteByMessageId(account.name, messageId) : null;
                     const attachments = parsed?.attachments || [];
+                    if (noteFile) {
+                      if (attachments.length > 0) {
+                        const savedAttachments = await plugin.saveAttachments(account, parsed, attachments);
+                        await plugin.updateNoteWithAttachments(noteFile, parsed, attachments, savedAttachments, messageId);
+                        total++;
+                      }
+                      if (messageId) savedMessageIds.add(messageId);
+                      return;
+                    }
+                    if (messageId && fetchedIds.includes(messageId)) return; // 无对应笔记，视为完成
                     const savedAttachments = attachments.length > 0
                       ? await plugin.saveAttachments(account, parsed, attachments) : [];
                     const markdownContent = await plugin.createMarkdownContent(account, parsed, attachments, '未读', savedAttachments);
@@ -3881,6 +4400,271 @@ export default class MailPlugin extends Plugin {
       try { imapClient.end(); } catch (e) { console.warn('关闭 IMAP 连接时忽略异常:', (e as any)?.message); }
     }
     return total;
+  }
+
+  /**
+   * 为指定邮件笔记补下载大附件（仅正文收取模式）：
+   * 按 frontmatter 的 uid/account 定位 IMAP UID，整封取回 → 附件落盘 →
+   * 原地更新笔记（frontmatter 移除 largeAttachment/uid，附件区替换为真实链接），不新建重复笔记。
+   * @returns 下载到的附件总数
+   */
+  async downloadLargeAttachmentForNote(noteFile: TFile): Promise<number> {
+    const fm = (this.app.metadataCache.getFileCache(noteFile)?.frontmatter || {}) as Record<string, any>;
+    let uid = Number(fm.uid);
+    const accountName = String(fm.account || '');
+    const account = this.settings.accounts.find(a => a.name === accountName);
+    if (!account) {
+      new Notice('该笔记缺少账户信息，无法定位邮件');
+      return 0;
+    }
+    // 存量笔记可能没有 uid frontmatter：退化为按 Message-ID 在服务器上检索定位
+    const messageIdHint = String(fm.mailID || '');
+    const imapClient = await this.connectIMAP(account);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const openBoxTimer = setTimeout(() => reject(new Error('openBox 超时（30s）')), 30000);
+        imapClient.openBox('INBOX', false, async (err: any) => {
+          clearTimeout(openBoxTimer);
+          if (err) { console.error('openBox 失败:', err?.message || err); reject(err); return; }
+          try {
+            if (!(uid > 0) && messageIdHint) {
+              uid = await new Promise<number>((res, rej) => {
+                imapClient.search([['HEADER', 'Message-ID', messageIdHint]], (e: any, uids: number[]) => {
+                  if (e || !uids || uids.length === 0) { rej(e || new Error('未在服务器找到该邮件')); return; }
+                  res(uids[0]);
+                });
+              });
+              console.log(`无 uid frontmatter，按 Message-ID 检索到 UID ${uid}`);
+            }
+            if (!(uid > 0)) {
+              new Notice('该笔记缺少 IMAP UID 与 Message-ID，无法定位邮件（请先重新收取此邮件）');
+              resolve();
+              return;
+            }
+            await this.fetchFullEmailByUid(imapClient, uid, noteFile, account);
+            resolve();
+          } catch (e) {
+            reject(e);
+          }
+        });
+      });
+    } finally {
+      try { imapClient.end(); } catch (e) { console.warn('关闭 IMAP 连接时忽略异常:', (e as any)?.message); }
+    }
+    return uid > 0 ? 1 : 0;
+  }
+
+  /** 按 UID 整封取回邮件并把附件补进笔记（原笔记附件区/frontmatter 被原地更新） */
+  private async fetchFullEmailByUid(imapClient: any, uid: number, noteFile: TFile, account: MailAccount): Promise<void> {
+    new Notice(`正在下载大附件（${account.name}，UID ${uid}）…`);
+    await new Promise<void>((resolve, reject) => {
+      let emailBuffer = Buffer.alloc(0);
+      const f = imapClient.fetch([uid], { bodies: '' });
+      f.on('message', (msg: any) => {
+        msg.on('body', (stream: any) => {
+          stream.on('data', (chunk: any) => { emailBuffer = Buffer.concat([emailBuffer, chunk]); });
+        });
+      });
+      f.once('error', (err: any) => { console.error('补下载大附件失败:', err); reject(err); });
+      f.once('end', async () => {
+        try {
+          const parsed = await mailparser.simpleParser(emailBuffer, { skipImageLinks: true, defaultCharset: 'utf-8' });
+          const attachments = parsed?.attachments || [];
+          if (attachments.length === 0) {
+            new Notice('该邮件没有附件');
+            resolve();
+            return;
+          }
+          const savedAttachments = await this.saveAttachments(account, parsed, attachments);
+          const messageId = parsed.messageId ? parsed.messageId.replace(/[<>]/g, '') : '';
+          await this.updateNoteWithAttachments(noteFile, parsed, attachments, savedAttachments, messageId);
+          const list = this.settings.oversizedEmails?.[account.id] || [];
+          this.settings.oversizedEmails[account.id] = list.filter(o => o.messageId !== messageId);
+          await this.saveSettings();
+          new Notice(`大附件下载完成：${account.name} 下载了 ${attachments.length} 个附件，笔记已更新`);
+          resolve();
+        } catch (e) {
+          console.error('补下载大附件处理失败:', e);
+          reject(e);
+        }
+      });
+    });
+  }
+
+  /** 按账户名 + Message-ID 定位已保存的邮件笔记（收件箱/已发送） */
+  private findMailNoteByMessageId(accountName: string, messageId: string): TFile | null {
+    const prefix = `${this.settings.obmailStoragePath}/${accountName}/`;
+    const norm = this.normalizeMailId(messageId);
+    if (!norm) return null;
+    for (const f of this.app.vault.getMarkdownFiles()) {
+      if (!f.path.startsWith(prefix)) continue;
+      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter;
+      if (fm?.mailID && this.normalizeMailId(fm.mailID) === norm) return f;
+    }
+    return null;
+  }
+
+  /**
+   * 原地更新邮件笔记的附件区与 frontmatter：
+   * - 移除 largeAttachment / pendingAttachmentNames / uid 标识
+   * - 附件清单替换为真实下载链接
+   */
+  private async updateNoteWithAttachments(noteFile: TFile, parsed: any, attachments: any[], savedAttachments: Array<{originalFilename: string; savedPath: string}>, messageId: string): Promise<void> {
+    const vault = this.app.vault;
+    const content = await vault.read(noteFile);
+    // 1. 替换/追加附件区（移除旧的"## 大附件（未下载）"清单段，写入真实链接）
+    const attLines: string[] = [];
+    for (const attachment of attachments) {
+      const sanitizedFilename = this.sanitizeAttachmentFilename(attachment.filename, this.mimeToExt(attachment.mimeType));
+      let attachmentPath = null;
+      const saved = savedAttachments.find(sa => sa.originalFilename === attachment.filename);
+      if (saved) {
+        const idx = saved.savedPath.indexOf('收件箱/');
+        attachmentPath = idx >= 0 ? saved.savedPath.substring(idx) : saved.savedPath;
+      }
+      if (!attachmentPath) {
+        const date = parsed.date || new Date();
+        const dateStr = this.getCSTDateString(date);
+        const attDirName = this.settings.obmailAttachmentDir;
+        attachmentPath = `收件箱/${attDirName}/${dateStr}/${sanitizedFilename}`;
+      }
+      attLines.push(`- [${sanitizedFilename}](${attachmentPath})`);
+    }
+    const newAttSection = '\n\n## 附件\n\n' + attLines.join('\n');
+    // 去掉旧的待下载清单段与（可能存在的）旧附件段，再追加新附件段
+    let body = content.replace(/\n\n## 大附件（未下载）[\s\S]*?(?=\n## |\n*$)/, '');
+    body = body.replace(/\n\n## 附件[\s\S]*?(?=\n## |\n*$)/, '');
+    // 正文里的 cid: 内联图：附件已随整封邮件取回，顺带把引用替换为 data URI（仅替换图片引用，不重写正文）
+    if (parsed.html && /cid:/i.test(body)) {
+      body = this.replaceCidRefsInNote(body, parsed.html, attachments);
+    }
+    body = body.trimEnd() + newAttSection + '\n';
+    // 2. frontmatter：移除大附件标识字段
+    body = body
+      .replace(/^largeAttachment:.*\n?/m, '')
+      .replace(/^pendingAttachmentNames:.*\n?/m, '')
+      .replace(/^uid:.*\n?/m, '');
+    await vault.modify(noteFile, body);
+    console.log(`笔记 ${noteFile.path} 已更新：${attLines.length} 个附件`);
+  }
+
+  /** 把笔记正文中的 cid: 图片引用替换为 data URI（附件已随整封邮件取回），仅改引用不动其它内容 */
+  private replaceCidRefsInNote(body: string, html: string, attachments: any[]): string {
+    for (const att of attachments || []) {
+      const cid = String(att.cid || '').trim();
+      if (!cid || !att.content) continue;
+      const content = Buffer.isBuffer(att.content) ? att.content : Buffer.from(att.content);
+      if (content.length > 8 * 1024 * 1024) continue; // 超大内嵌图放弃内联
+      const dataUri = `data:${att.contentType || 'application/octet-stream'};base64,${content.toString('base64')}`;
+      // 直接替换 cid:<id> token（引号/括号等周围语法原样保留）
+      // Foxmail 生成的引用常带前缀（cid:_Foxmail.N@<id>），两种形式都匹配
+      const safe = cid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      body = body.replace(new RegExp(`cid:${safe}`, 'gi'), dataUri);
+      body = body.replace(new RegExp(`cid:_Foxmail\\.\\d+@${safe}`, 'gi'), dataUri);
+    }
+    return body;
+  }
+
+  /**
+   * 修复历史邮件笔记中的 cid: 内联图片引用：旧版本在"仅正文"模式下跳过了内联图附件，
+   * 导致笔记正文图片裂图。按笔记 frontmatter 的 uid（或 Message-ID 检索）整封取回邮件，
+   * 把正文中的 cid: 引用替换为 data URI。只修改图片引用，不动其它内容。
+   */
+  async repairCidImagesInNotes(): Promise<{ scanned: number; fixed: number; failed: number }> {
+    const basePath = this.settings.obmailStoragePath;
+    const candidates: Array<{ file: TFile; fm: Record<string, any> }> = [];
+    for (const f of this.app.vault.getMarkdownFiles()) {
+      if (!f.path.toLowerCase().endsWith('.md')) continue;
+      if (!f.path.startsWith(`${basePath}/`)) continue;
+      const fm = (this.app.metadataCache.getFileCache(f)?.frontmatter || {}) as Record<string, any>;
+      if (!fm.mailID) continue;
+      if (await this.noteBodyContainsCid(f)) candidates.push({ file: f, fm });
+    }
+    if (candidates.length === 0) return { scanned: 0, fixed: 0, failed: 0 };
+    console.log(`发现 ${candidates.length} 篇含 cid: 引用的笔记，开始修复…`);
+    let fixed = 0;
+    let failed = 0;
+    // 按账户分组处理，每账户复用一条 IMAP 连接
+    const byAccount = new Map<string, Array<{ file: TFile; fm: Record<string, any> }>>();
+    for (const c of candidates) {
+      const name = String(c.fm.account || '');
+      if (!this.settings.accounts.some(a => a.name === name)) continue;
+      if (!byAccount.has(name)) byAccount.set(name, []);
+      byAccount.get(name)!.push(c);
+    }
+    for (const [accountName, items] of byAccount) {
+      const account = this.settings.accounts.find(a => a.name === accountName)!;
+      const imapClient = await this.connectIMAP(account);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const openBoxTimer = setTimeout(() => reject(new Error('openBox 超时（30s）')), 30000);
+          imapClient.openBox('INBOX', false, async (err: any) => {
+            clearTimeout(openBoxTimer);
+            if (err) { console.error(`openBox 失败:`, err?.message || err); reject(err); return; }
+            try {
+              for (const item of items) {
+                const fm = item.fm;
+                let uid = Number(fm.uid);
+                if (!(uid > 0) && fm.mailID) {
+                  try {
+                    uid = await new Promise<number>((res, rej) => {
+                      imapClient.search([['HEADER', 'Message-ID', String(fm.mailID)]], (e: any, uids: number[]) => {
+                        if (e || !uids || uids.length === 0) rej(e || new Error('not found'));
+                        else res(uids[0]);
+                      });
+                    });
+                    console.log(`按 Message-ID 检索到 UID ${uid}: ${item.file.path}`);
+                  } catch (se) {
+                    console.warn(`检索 Message-ID 失败（${item.file.path}）:`, (se as any)?.message || se);
+                    uid = 0;
+                  }
+                }
+                if (!(uid > 0)) { failed++; continue; }
+                try {
+                  const emailBuffer = await new Promise<Buffer>((res, rej) => {
+                    let buf = Buffer.alloc(0);
+                    const f = imapClient.fetch([uid], { bodies: '' });
+                    f.on('message', (msg: any) => msg.on('body', (s: any) => s.on('data', (c: any) => { buf = Buffer.concat([buf, c]); })));
+                    f.once('error', rej);
+                    f.once('end', () => res(buf));
+                  });
+                  const parsed = await mailparser.simpleParser(emailBuffer, { skipImageLinks: true, defaultCharset: 'utf-8' });
+                  const attachments = parsed?.attachments || [];
+                  const content = await this.app.vault.read(item.file);
+                  const newBody = this.replaceCidRefsInNote(content, String(parsed.html || ''), attachments);
+                  if (newBody !== content) {
+                    await this.app.vault.modify(item.file, newBody);
+                    fixed++;
+                    console.log(`已修复内联图片: ${item.file.path}`);
+                  } else {
+                    console.warn(`修复无变化（cid 未匹配到附件 Content-ID）: ${item.file.path}`);
+                    failed++;
+                  }
+                } catch (e) {
+                  console.error(`修复 ${item.file.path} 失败:`, (e as any)?.message || e);
+                  failed++;
+                }
+              }
+              resolve();
+            } catch (e) { reject(e); }
+          });
+        });
+      } finally {
+        try { imapClient.end(); } catch (e) { console.warn('关闭 IMAP 连接时忽略异常:', (e as any)?.message); }
+      }
+    }
+    return { scanned: candidates.length, fixed, failed };
+  }
+
+  /** 轻量判断笔记正文是否含 cid: 图片引用（读全文一次，结果不缓存） */
+  private async noteBodyContainsCid(file: TFile): Promise<boolean> {
+    try {
+      const content = await this.app.vault.cachedRead(file);
+      const body = content.replace(/^---[\s\S]*?---\s*/, '');
+      return /(?:src|background|poster)\s*=\s*["']?cid:/i.test(body) || /cid:[^"'\s)]+/.test(body);
+    } catch {
+      return false;
+    }
   }
 
   /** 统一规范化 messageId，用于把去重列表与笔记 frontmatter 的 mailID 对齐比较 */
@@ -3944,9 +4728,46 @@ export default class MailPlugin extends Plugin {
     if (removedTotal > 0) await this.saveSettings();
     return removedTotal;
   }
+
+  /**
+   * 修复历史邮件笔记的全局样式污染：
+   * 旧版本入库时未清理 <style> 块，其中的 body/html 全局选择器会改变整个 Obsidian 的字体。
+   * 只移除 style 块（含未闭合的），保留正文、附件清单等全部用户内容；不删除任何文件。
+   */
+  async repairMailNoteStyles(): Promise<{ scanned: number; fixed: number }> {
+    const basePath = this.settings.obmailStoragePath || '';
+    const files = this.app.vault.getFiles().filter(f =>
+      f.path.toLowerCase().endsWith('.md') &&
+      (!basePath || f.path.startsWith(basePath + '/')) &&
+      this.app.metadataCache.getFileCache(f)?.frontmatter?.type === '邮件笔记'
+    );
+    let fixed = 0;
+    for (const f of files) {
+      try {
+        const content = await this.app.vault.cachedRead(f);
+        if (!/<style\b/i.test(content)) continue;
+        // 附件清单在 HTML 之后追加，先分离保护，避免未闭合 style 的清理波及
+        const attIdx = content.search(/\n##\s*附件\s*\n/);
+        const main = attIdx >= 0 ? content.slice(0, attIdx) : content;
+        const tail = attIdx >= 0 ? content.slice(attIdx) : '';
+        const cleaned = stripStyleBlocks(main);
+        if (cleaned !== main) {
+          // 保证附件清单与 HTML 正文之间有空行（Markdown HTML 块以空行结束，否则附件段会被当作源码）
+          const fixedContent = tail
+            ? cleaned.replace(/\s+$/, '') + '\n\n' + tail.replace(/^\s+/, '')
+            : cleaned;
+          await this.app.vault.modify(f, fixedContent);
+          fixed++;
+        }
+      } catch (err) {
+        console.error('修复邮件笔记样式失败:', f.path, err);
+      }
+    }
+    return { scanned: files.length, fixed };
+  }
   
   // 创建Markdown内容
-  async createMarkdownContent(account: MailAccount, parsed: any, attachments: any[] = [], emailStatus: string = '未读', savedAttachments?: Array<{originalFilename: string, savedPath: string}>): Promise<string> {
+  async createMarkdownContent(account: MailAccount, parsed: any, attachments: any[] = [], emailStatus: string = '未读', savedAttachments?: Array<{originalFilename: string, savedPath: string}>, pendingLargeAtt?: Array<{ name: string; size: number; mimeType?: string }>, imapUid?: number): Promise<string> {
     // 基础信息
     const from = parsed.from?.text || '未知发件人';
     const to = parsed.to?.text || '未知收件人';
@@ -3979,29 +4800,34 @@ export default class MailPlugin extends Plugin {
     let bodyContent = '';
     let obmailScope = '';
     let obmailCss = '';
-    if (parsed.text) {
+    // 发件人常把表格直接粘贴进邮件（multipart/alternative 同时带纯文本与 HTML 版）。
+    // 纯文本版表格是散乱文本，此时优先保存 HTML 版以原样保留表格结构。
+    const htmlHasTable = !!parsed.html && /<table[\s>]/i.test(String(parsed.html));
+    if (parsed.text && !htmlHasTable) {
       console.log('使用文本正文:', String(parsed.text).substring(0, 100) + '...');
       bodyContent = String(parsed.text);
     } else if (parsed.html) {
       const htmlStr = String(parsed.html);
+      // Foxmail 内嵌图片为 cid: 引用，先内联为 data URI 再入库，否则 Obsidian 显示裂图
+      const cidResult = inlineCidImages(htmlStr, attachments || []);
       const mode = this.settings.htmlDisplayMode || 'html-styled';
       if (mode === 'formatted') {
         console.log('使用格式化 HTML 源码模式');
-        bodyContent = formatHTMLSafely(htmlStr);
+        bodyContent = formatHTMLSafely(cidResult.html);
       } else if (mode === 'markdown') {
-        console.log('使用HTML正文，长度:', htmlStr.length);
+        console.log('使用HTML正文，长度:', cidResult.html.length);
         // 将HTML转换为Markdown
         try {
           // 先清理 style/script/注释/缩进，再转换（修复 <style type="text/css"> 导致源码泄露的问题）
-          const cleanedHtml = cleanHtmlForMarkdown(htmlStr);
+          const cleanedHtml = cleanHtmlForMarkdown(cidResult.html);
           // 使用html-to-markdown转换，配置更友好的转换选项
           bodyContent = await convert(cleanedHtml, {
             headingStyle: 'atx',
             bulletListMarker: '-',
             codeBlockStyle: 'fenced',
             emDelimiter: '*',
-            // 不下载HTML中的远程资源
-            getImageUrl: () => null
+            // 不下载远程资源；data URI（Foxmail 内嵌图片内联结果）原样保留为 Markdown 图片
+            getImageUrl: (url: string) => (/^data:/i.test(url) ? url : null)
           });
           console.log('HTML转换为Markdown成功，结果长度:', bodyContent.length);
         } catch (error) {
@@ -4013,9 +4839,9 @@ export default class MailPlugin extends Plugin {
         // html-styled：保留原始样式渲染
         // 1. 提取 CSS 并加作用域前缀（只在本邮件的 scope div 内生效，不污染 Obsidian）
         // 2. 正文包裹同名 scope div，规范化为 Markdown 安全的 HTML 块
-        console.log('使用保留原始样式模式，HTML长度:', htmlStr.length);
+        console.log('使用保留原始样式模式，HTML长度:', cidResult.html.length);
         obmailScope = `obmail-s-${simpleHash((parsed.messageId || '') + (parsed.subject || '') + dateStr)}`;
-        const extracted = extractStyles(htmlStr);
+        const extracted = extractStyles(cidResult.html);
         obmailCss = scopeCss(extracted.css, obmailScope);
         const bodyHtml = normalizeHtmlBlock(extracted.html);
         bodyContent = `<div class="${obmailScope} obmail-mail-body">\n${bodyHtml}\n</div>`;
@@ -4034,7 +4860,11 @@ to: ${sanitizeValue(to)}
 subject: ${sanitizeValue(subject)}
 account: ${sanitizeValue(account.name)}
 mailID: ${sanitizeValue(parsed.messageId || '')}
-cssclasses:
+${(pendingLargeAtt && pendingLargeAtt.length > 0)
+  ? `largeAttachment: true
+pendingAttachmentNames: ${sanitizeValue(pendingLargeAtt.map(a => a.name).join(','))}
+uid: ${Number(imapUid) || ''}
+` : ''}cssclasses:
   - email-note
 ${obmailScope ? `obmailscope: ${obmailScope}
 obmailcss: |
@@ -4045,6 +4875,16 @@ ${obmailCss.split('\n').map(l => '  ' + l).join('\n')}
 
 ${bodyContent}
 `;
+    
+    // 待下载的大附件清单（仅正文收取模式）：列出文件名与大小，提示可手动下载
+    if (pendingLargeAtt && pendingLargeAtt.length > 0) {
+      markdown += '\n\n## 大附件（未下载）\n\n';
+      markdown += `共 ${pendingLargeAtt.length} 个附件因邮件体积较大未自动下载，可通过邮件视图「下载大附件」或命令面板下载。\n\n`;
+      for (const a of pendingLargeAtt.slice(0, 50)) {
+        markdown += `- ${a.name}（${a.mimeType || '未知类型'}，${(a.size / 1024 / 1024).toFixed(2)}MB）\n`;
+      }
+      if (pendingLargeAtt.length > 50) markdown += `- …另有 ${pendingLargeAtt.length - 50} 个附件\n`;
+    }
     
     // 附件链接
     if (attachments.length > 0) {
@@ -4842,116 +5682,111 @@ ${bodyContent}
     }
   }
   
-  // 从草稿发送邮件方法
+  /** 解析草稿笔记（frontmatter + 正文 + 附件），供"编辑草稿/从草稿发送"共用 */
+  async parseDraftFile(file: TFile): Promise<DraftData | null> {
+    const raw = await this.app.vault.read(file);
+    const fm = (this.app.metadataCache.getFileCache(file)?.frontmatter || {}) as Record<string, any>;
+    if (String(fm.type || '').trim() !== 'draft') return null;
+
+    const accountName = String(fm.account || '').trim();
+    const fromEmail = String(fm.from || '').trim();
+    const account = this.settings.accounts.find(a => a.name === accountName)
+      || this.settings.accounts.find(a => a.email === fromEmail)
+      || null;
+
+    const toList = (v: any) => parseEmailList(String(v ?? '')).map(formatAddress);
+    const subject = String(fm.subject || '').trim();
+    const bodyMatch = raw.match(/^---[\s\S]*?---\s*([\s\S]*)$/);
+    const body = bodyMatch ? bodyMatch[1].trim() : '';
+
+    const attachments = await this.loadDraftAttachments(file, fm);
+
+    // 草稿可能由"回复/转发"产生：sourceFile 指向原邮件（发送后保存为已发送时保留该引用）
+    const sfPath = String(fm.sourceFile || '').trim();
+    const sf = sfPath ? this.app.vault.getAbstractFileByPath(sfPath) : null;
+    const sourceFile = sf instanceof TFile ? sf : null;
+
+    return { account, accountName, to: toList(fm.to), cc: toList(fm.cc), bcc: toList(fm.bcc), subject, body, attachments, sourceFile };
+  }
+
+  /** 读取草稿附件（含其在 Vault 中的路径 sourcePath，发送后据此移动到已发送目录） */
+  private async loadDraftAttachments(file: TFile, fm: Record<string, any>): Promise<Array<{ filename: string; content: Buffer; sourcePath?: string }>> {
+    const vault = this.app.vault;
+    const draftDir = file.parent?.path ?? '';
+    const dirName = this.settings.obmailAttachmentDir || 'attachments';
+    const out: Array<{ filename: string; content: Buffer; sourcePath?: string }> = [];
+    const pushFile = async (f: TFile) => {
+      const buf = await vault.readBinary(f);
+      out.push({ filename: f.name, content: Buffer.from(buf), sourcePath: f.path });
+    };
+
+    // 优先按 atta 指定的相对路径加载（最精确，避免误取其他草稿的附件）
+    const atta = String(fm.atta || '').trim();
+    if (atta) {
+      for (const rel of atta.split(',').map(s => s.trim()).filter(Boolean)) {
+        const candidates = [`${draftDir}/${rel}`, `${this.settings.obmailStoragePath}/${rel}`];
+        for (const c of candidates) {
+          const f = vault.getAbstractFileByPath(normalizePath(c));
+          if (f instanceof TFile) { await pushFile(f); break; }
+        }
+      }
+      if (out.length > 0) return out;
+    }
+
+    // 兜底：无 atta 时扫描附件目录（先按草稿名子目录，再兼容旧版共享目录）
+    for (const rel of [`${dirName}/${file.basename}`, dirName]) {
+      const dir = vault.getAbstractFileByPath(normalizePath(`${draftDir}/${rel}`));
+      if (dir instanceof TFolder) {
+        for (const child of dir.children) if (child instanceof TFile) await pushFile(child);
+        if (out.length > 0) return out;
+      }
+    }
+    return out;
+  }
+
+  /** 打开写信页并预填充草稿内容（保存草稿时更新原文件，不新建） */
+  async openDraftInCompose(file: TFile): Promise<void> {
+    const draft = await this.parseDraftFile(file);
+    if (!draft) { new Notice('无法解析草稿元数据'); return; }
+    await this.openComposeView({
+      accountId: draft.account?.id,
+      to: draft.to.join(', '),
+      cc: draft.cc.join(', '),
+      bcc: draft.bcc.join(', '),
+      subject: draft.subject,
+      content: draft.body
+    }, draft.attachments, draft.sourceFile, file);
+  }
+
+  /** 直接从草稿发送（供列表/阅读窗格调用；发送前的确认弹窗由调用方负责） */
+  async sendDraftFile(file: TFile): Promise<void> {
+    const draft = await this.parseDraftFile(file);
+    if (!draft) { new Notice('无法解析草稿元数据'); return; }
+    if (!draft.account) {
+      new Notice(`未找到草稿对应的账户「${draft.accountName}」，请先编辑草稿选择账户`);
+      await this.openDraftInCompose(file);
+      return;
+    }
+    if (draft.to.length === 0 || !draft.subject || !draft.body.trim()) {
+      new Notice('草稿缺少收件人/主题/正文，请先补全');
+      await this.openDraftInCompose(file);
+      return;
+    }
+    await this.sendEmail(draft.account, draft.to, draft.subject, draft.body, draft.attachments, draft.cc, draft.bcc, draft.sourceFile ?? undefined, file);
+  }
+
+  // 从草稿发送邮件命令（打开写信页预填充，用户确认后发送）
   async sendFromDraft(): Promise<void> {
-    // 获取当前打开的草稿文件
     const activeFile = this.app.workspace.getActiveFile();
-    
     if (!activeFile || activeFile.extension !== 'md') {
       new Notice('请先打开一个邮件草稿');
       return;
     }
-    
-    // 读取草稿内容
-    const draftContent = await this.app.vault.read(activeFile);
-    
-    // 解析草稿元数据
-    const metadataMatch = draftContent.match(/---([\s\S]*?)---/);
-    if (!metadataMatch) {
-      new Notice('无法解析草稿元数据');
-      return;
-    }
-    
-    const metadata = metadataMatch[1];
-    const accountMatch = metadata.match(/account: (.*)/);
-    const toMatch = metadata.match(/to: (.*)/);
-    const ccMatch = metadata.match(/cc: (.*)/);
-    const bccMatch = metadata.match(/bcc: (.*)/);
-    const subjectMatch = metadata.match(/subject: (.*)/);
-    const typeMatch = metadata.match(/type: (.*)/);
-    const attaMatch = metadata.match(/atta: (.*)/);  // 新增：匹配atta属性
-    
-    if (!typeMatch || typeMatch[1].trim() !== 'draft') {
-      new Notice('这不是一个邮件草稿');
-      return;
-    }
-    
-    if (!accountMatch || !subjectMatch) {
-      new Notice('草稿信息不完整');
-      return;
-    }
-    
-    const accountName = accountMatch[1].trim();
-    const to = toMatch ? parseEmailList(toMatch[1]).map(formatAddress) : [];
-    const cc = ccMatch ? parseEmailList(ccMatch[1]).map(formatAddress) : [];
-    const bcc = bccMatch ? parseEmailList(bccMatch[1]).map(formatAddress) : [];
-    const subject = subjectMatch[1].trim();
-    
-    // 提取草稿正文
-    const bodyMatch = draftContent.match(/---[\s\S]*?---([\s\S]*)/);
-    const body = bodyMatch ? bodyMatch[1].trim() : '';
-    
-    // 查找对应的邮件账户
-    const account = this.settings.accounts.find(a => a.name === accountName);
-    
-    // 处理附件：优先使用atta属性指定的附件，否则从草稿文件所在目录下的attachments文件夹加载所有附件
-    const attachments: any[] = [];
-    
-    if (attaMatch) {
-      // 使用atta属性指定的附件路径列表（包含相对路径）
-      const attachmentPaths = attaMatch[1].trim().split(',').map(path => path.trim());
-      
-      // 根据相对路径加载附件文件
-      for (const attachmentPath of attachmentPaths) {
-        // 构建完整路径（相对于草稿文件的父目录）
-        const fullPath = `${activeFile.parent?.path ?? ''}/${attachmentPath}`;
-        const attachmentFile = this.app.vault.getAbstractFileByPath(fullPath);
-        
-        if (attachmentFile && attachmentFile instanceof TFile) {
-          // 读取附件文件内容
-          const fileBuffer = await this.app.vault.readBinary(attachmentFile);
-          // 提取文件名作为附件名称
-          attachments.push({
-            filename: attachmentFile.name,
-            content: Buffer.from(fileBuffer)
-          });
-        }
-      }
-    } else {
-      // 如果没有atta属性，按原有逻辑加载所有附件
-      // 获取草稿文件所在的目录
-      const draftDir = activeFile.parent?.path ?? '';
-      const attachmentsDirPath = `${draftDir}/attachments`;
-      const attachmentsDir = this.app.vault.getAbstractFileByPath(attachmentsDirPath);
-      
-      if (attachmentsDir && attachmentsDir instanceof TFolder) {
-        // 遍历附件目录中的所有文件
-        for (const child of attachmentsDir.children) {
-          if (child instanceof TFile) {
-            // 读取附件文件内容
-            const fileBuffer = await this.app.vault.readBinary(child);
-            attachments.push({
-              filename: child.name,
-              content: Buffer.from(fileBuffer)
-            });
-          }
-        }
-      }
-    }
-    
-    // 打开写信标签页，预填充草稿内容（保存草稿时会更新原草稿文件，不新建）
-    await this.openComposeView({
-      accountId: account?.id,
-      to: to.join(', '),
-      cc: cc.join(', '),
-      bcc: bcc.join(', '),
-      subject: subject,
-      content: body
-    }, attachments, activeFile, activeFile);
+    await this.openDraftInCompose(activeFile);
   }
 
   // 添加发送邮件方法
-  async sendEmail(account: MailAccount, to: string[], subject: string, body: string, attachments: any[] = [], cc: string[] = [], bcc: string[] = [], sourceFile?: TFile): Promise<void> {
+  async sendEmail(account: MailAccount, to: string[], subject: string, body: string, attachments: any[] = [], cc: string[] = [], bcc: string[] = [], sourceFile?: TFile, draftFile?: TFile): Promise<void> {
     try {
       const transporter = await this.createSMTPClient(account);
       
@@ -4983,8 +5818,8 @@ ${bodyContent}
       const info = await transporter.sendMail(mailOptions);
       console.log('邮件发送成功:', info.messageId);
       
-      // 保存已发送邮件
-      await this.saveSentEmail(account, to, subject, body, attachments, cc, bcc, sourceFile);
+      // 保存已发送邮件（若从草稿发送，草稿笔记与附件一并移动到已发送目录）
+      await this.saveSentEmail(account, to, subject, body, attachments, cc, bcc, sourceFile, draftFile);
       
       new Notice('邮件发送成功');
     } catch (err) {
@@ -4995,10 +5830,11 @@ ${bodyContent}
   }
   
   // 保存邮件草稿（existingDraft 存在时更新原草稿文件，否则新建）
-  async saveDraft(account: MailAccount | null, to: string[], subject: string, body: string, attachments: any[] = [], cc: string[] = [], bcc: string[] = [], sourceFile?: TFile, existingDraft?: TFile): Promise<void> {
+  async saveDraft(account: MailAccount | null, to: string[], subject: string, body: string, attachments: any[] = [], cc: string[] = [], bcc: string[] = [], sourceFile?: TFile, existingDraft?: TFile): Promise<{ file: TFile; savedAttachments: Array<{ filename: string; savedPath: string }> }> {
     try {
       const vault = this.app.vault;
       const basePath = this.settings.obmailStoragePath;
+      const attDirName = this.settings.obmailAttachmentDir || 'attachments';
       
       let draftPath: string;
       let accountName: string;
@@ -5028,6 +5864,24 @@ ${bodyContent}
       // 移除所有特殊字符，包括空格，确保文件名安全
       const sanitizedSubject = draftSubject.replace(/[/*?:"<>|\s]/g, '_');
       const draftFilename = `${dateStr}-${timeStr}-${sanitizedSubject}-草稿.md`;
+      // 附件放在 草稿箱/<附件目录>/<草稿名>/ 下，与草稿笔记一一对应，发送时可整体移动
+      const draftBaseName = existingDraft ? existingDraft.basename : draftFilename.replace(/\.md$/, '');
+      const draftParentDir = existingDraft ? (existingDraft.parent?.path ?? draftPath) : draftPath;
+      const attRelDir = `${attDirName}/${draftBaseName}`;
+
+      // 附件落盘名：清理特殊字符 + 重名去重（保证 atta 记录与实际文件名一致）
+      const attNames: string[] = [];
+      for (const att of attachments) {
+        let n = this.sanitizeAttachmentFilename(att.filename, this.mimeToExt(att.mimeType));
+        let c = 1;
+        while (attNames.includes(n)) {
+          const ext = path.extname(n);
+          const b = path.basename(n, ext);
+          n = `${b}-${c}${ext}`;
+          c++;
+        }
+        attNames.push(n);
+      }
       
       // 替换可能破坏YAML格式的字符，包括冒号、引号、换行符、反斜杠等
       const sanitizeValue = (value: any): string => {
@@ -5055,11 +5909,9 @@ bcc: ${sanitizeValue(bcc.join(', '))}
 subject: ${sanitizeValue(subject)}
 `;
       
-      // 添加附件信息（如果存在附件）
-      if (attachments.length > 0) {
-        // 构建附件的相对路径（相对于草稿文件位置）
-        const attachmentPaths = attachments.map(att => `attachments/${att.filename}`).join(',');
-        draftContent += `atta: ${sanitizeValue(attachmentPaths)}
+      // 添加附件信息（相对草稿文件位置：<附件目录>/<草稿名>/<文件名>）
+      if (attNames.length > 0) {
+        draftContent += `atta: ${attNames.map(n => `${attRelDir}/${n}`).join(',')}
 `;
       }
       
@@ -5077,35 +5929,33 @@ sourceFileName: ${sanitizeValue(sourceFileName)}
 ${body}`;
       
       // 保存草稿文件（从已有草稿打开时更新原文件，避免草稿越存越多）
+      let draftFileObj: TFile;
       if (existingDraft) {
         await vault.modify(existingDraft, draftContent);
+        draftFileObj = existingDraft;
       } else {
-        const draftFilePath = `${draftPath}/${draftFilename}`;
-        await vault.create(draftFilePath, draftContent);
+        draftFileObj = await vault.create(`${draftPath}/${draftFilename}`, draftContent);
       }
       
-      // 保存附件
+      // 保存附件到 草稿箱/<附件目录>/<草稿名>/
+      const savedAttachments: Array<{ filename: string; savedPath: string }> = [];
       if (attachments.length > 0) {
-        const attachmentsDir = existingDraft && existingDraft.parent
-          ? `${existingDraft.parent.path}/attachments`
-          : `${draftPath}/attachments`;
+        const attachmentsDir = `${draftParentDir}/${attRelDir}`;
         await this.ensureDirectoryExists(attachmentsDir);
-        
-        for (const attachment of attachments) {
-          // 移除附件文件名中的空格和特殊字符
-          const sanitizedAttachmentFilename = this.sanitizeAttachmentFilename(attachment.filename, this.mimeToExt(attachment.mimeType));
-          const attachmentPath = `${attachmentsDir}/${sanitizedAttachmentFilename}`;
+        for (let i = 0; i < attachments.length; i++) {
+          const attachment = attachments[i];
+          const attachmentPath = `${attachmentsDir}/${attNames[i]}`;
           const existingFile = vault.getAbstractFileByPath(attachmentPath);
           if (existingFile && existingFile instanceof TFile) {
             await vault.modifyBinary(existingFile, attachment.content);
           } else {
             await vault.createBinary(attachmentPath, attachment.content);
           }
+          savedAttachments.push({ filename: attachment.filename, savedPath: attachmentPath });
         }
       }
       
-      // 保存成功
-      
+      return { file: draftFileObj, savedAttachments };
     } catch (err) {
       console.error('保存草稿时出错:', err);
       throw err;
@@ -5113,11 +5963,12 @@ ${body}`;
   }
 
   // 保存已发送邮件
-  async saveSentEmail(account: MailAccount, to: string[], subject: string, body: string, attachments: any[] = [], cc: string[] = [], bcc: string[] = [], sourceFile?: TFile): Promise<void> {
+  async saveSentEmail(account: MailAccount, to: string[], subject: string, body: string, attachments: any[] = [], cc: string[] = [], bcc: string[] = [], sourceFile?: TFile, draftFile?: TFile): Promise<void> {
     try {
       const vault = this.app.vault;
       const basePath = this.settings.obmailStoragePath;
-      
+      const attachmentsFolderName = this.settings.obmailAttachmentDir || 'attachments';
+
       // 根据存储模式配置选择路径结构
       const date = new Date();
       const year = date.getFullYear();
@@ -5125,7 +5976,7 @@ ${body}`;
       const day = String(date.getDate()).padStart(2, '0');
       const monthFolder = `${year}-${month}`; // YYYY-MM
       const dateStr = `${year}-${month}-${day}`; // YYYY-MM-DD
-      
+
       const storageMode = this.settings.storageMode || 'daily';
       let sentPath: string;
       if (storageMode === 'monthly') {
@@ -5136,7 +5987,39 @@ ${body}`;
         sentPath = `${basePath}/${account.name}/已发送/${monthFolder}/${dateStr}`;
       }
       await this.ensureDirectoryExists(sentPath);
-      
+
+      // 先落盘附件（草稿附件从草稿目录移动过来，其余直接写入），拿到实际文件名后再写正文链接
+      const attachmentDir = `${basePath}/${account.name}/已发送/${attachmentsFolderName}/${dateStr}`;
+      const savedAttachments: Array<{ name: string; relPath: string }> = [];
+      if (attachments.length > 0) {
+        await this.ensureDirectoryExists(attachmentDir);
+        for (const attachment of attachments) {
+          const sanitized = this.sanitizeAttachmentFilename(attachment.filename, this.mimeToExt(attachment.mimeType));
+          let target = `${attachmentDir}/${sanitized}`;
+          let counter = 1;
+          while (vault.getAbstractFileByPath(target)) {
+            const ext = path.extname(sanitized);
+            const baseName = path.basename(sanitized, ext);
+            target = `${attachmentDir}/${baseName}-${counter}${ext}`;
+            counter++;
+          }
+          const actualName = target.substring(attachmentDir.length + 1);
+          try {
+            const src = attachment.sourcePath ? vault.getAbstractFileByPath(attachment.sourcePath) : null;
+            if (src instanceof TFile && src.path !== target) {
+              // 草稿附件：移动到已发送附件目录（不删除、不重复写盘）
+              await vault.rename(src, target);
+            } else if (!(src instanceof TFile)) {
+              await vault.createBinary(target, attachment.content);
+            }
+            savedAttachments.push({ name: actualName, relPath: `${account.name}/已发送/${attachmentsFolderName}/${dateStr}/${actualName}` });
+            console.log(`附件保存成功: ${target}`);
+          } catch (err) {
+            console.error(`保存附件 ${attachment.filename} 时出错:`, err);
+          }
+        }
+      }
+
       // 构建邮件对象（用于保存）
       const sentEmail = {
         from: `${account.name} <${account.email}>`,
@@ -5148,9 +6031,9 @@ ${body}`;
         text: body,
         attachments: attachments
       };
-      
+
       const timeStr = this.getCSTTimeString(date);
-      
+
       // 替换可能破坏YAML格式的字符，包括冒号、引号、换行符、反斜杠等
       const sanitizeValue = (value: any): string => {
         // 确保值是字符串类型
@@ -5179,7 +6062,7 @@ account: ${sanitizeValue(account.name)}
 cssclasses:
   - email-note
 `;
-      
+
       // 添加来源邮件链接信息（如果存在）
       if (sourceFile) {
         const sourceFileName = sourceFile.basename; // 获取不带扩展名的文件名
@@ -5188,83 +6071,34 @@ cssclasses:
 sourceFileName: ${sanitizeValue(sourceFileName)}
 `;
       }
-      
-      // 添加附件信息（如果存在附件）
-      if (attachments.length > 0) {
-        // 构建附件的相对路径（相对于已发送邮件位置）
-        const attachmentPaths = attachments.map(att => {
-          const dateStr = this.getCSTDateString(date);
-          return `${account.name}/已发送/${this.settings.obmailAttachmentDir}/${dateStr}/${att.filename}`;
-        }).join(',');
-        markdown += `atta: ${sanitizeValue(attachmentPaths)}
+
+      // 附件信息（实际落盘后的相对路径，已按附件目录/日期子目录计算）
+      if (savedAttachments.length > 0) {
+        markdown += `atta: ${sanitizeValue(savedAttachments.map(a => a.relPath).join(','))}
 `;
       }
-      
+
       markdown += `---
 
 # ${sentEmail.subject}
 
 ${sentEmail.text}
 `;
-      
-      // 附件链接
-      if (attachments.length > 0) {
+
+      // 附件链接（使用实际落盘文件名，避免重名后缀导致链接失效）
+      if (savedAttachments.length > 0) {
         markdown += '\n\n## 附件\n';
-        
-        // 使用全局设置的附件文件夹名称
-        const attachmentsFolderName = this.settings.obmailAttachmentDir;
-        // 日期字符串（用于附件目录）
-        const dateStr = this.getCSTDateString(date);
-        
-        // 附件存储目录（简化路径结构）
-        const attachmentDir = `${basePath}/${account.name}/已发送/${attachmentsFolderName}/${dateStr}`;
-        // 确保目录存在
-        await this.ensureDirectoryExists(attachmentDir);
-        
-        // 保存附件并生成链接
-        for (const attachment of attachments) {
-          // 移除附件文件名中的空格和特殊字符
-          const sanitizedAttachmentFilename = this.sanitizeAttachmentFilename(attachment.filename, this.mimeToExt(attachment.mimeType));
-          
-          // 保存附件到正确路径
-          const finalAttachmentPath = `${attachmentDir}/${sanitizedAttachmentFilename}`;
-          
-          // 检查文件是否已存在，如果存在则添加序号区分
-          let uniqueAttachmentPath = finalAttachmentPath;
-          let counter = 1;
-          while (vault.getAbstractFileByPath(uniqueAttachmentPath)) {
-            const ext = path.extname(sanitizedAttachmentFilename);
-            const baseName = path.basename(sanitizedAttachmentFilename, ext);
-            uniqueAttachmentPath = `${attachmentDir}/${baseName}-${counter}${ext}`;
-            counter++;
-          }
-          
-          try {
-            // 保存附件到Vault
-            await vault.createBinary(uniqueAttachmentPath, attachment.content);
-            console.log(`附件保存成功: ${uniqueAttachmentPath}`);
-          } catch (err) {
-            console.error(`保存附件 ${attachment.filename} 时出错:`, err);
-          }
-          
-          // 生成相对附件路径，便于在Obsidian中正确链接
-          const attachmentsRelPath = `${account.name}/已发送/${attachmentsFolderName}/${dateStr}`;
-          const relAttachmentPath = `${attachmentsRelPath}/${sanitizedAttachmentFilename}`;
-          
-          // 添加附件链接到Markdown内容
-          markdown += `- [${sanitizedAttachmentFilename}](${relAttachmentPath})`;
+        for (const a of savedAttachments) {
+          markdown += `- [${a.name}](${a.relPath})`;
         }
       }
-      
-      // 生成文件名
-      // 移除所有特殊字符，包括空格，确保文件名安全
+
+      // 生成文件名（与收件邮件一致的 主题-日期-时间.md）
       const subjectStr = (subject || '无主题').replace(/[/*?:"<>|\s]/g, '_');
       const filename = `${subjectStr}-${dateStr}-${timeStr}.md`;
-      
-      // 保存文件
-      const filePath = `${sentPath}/${filename}`;
-      
+
       // 检查文件是否存在，如果存在则添加序号
+      const filePath = `${sentPath}/${filename}`;
       let finalFilePath = filePath;
       let counter = 1;
       while (vault.getAbstractFileByPath(finalFilePath)) {
@@ -5273,11 +6107,16 @@ ${sentEmail.text}
         finalFilePath = `${sentPath}/${baseName} (${counter})${ext}`;
         counter++;
       }
-      
-      await vault.create(finalFilePath, markdown);
-      
-      // 保存成功
-      
+
+      if (draftFile && vault.getAbstractFileByPath(draftFile.path) instanceof TFile) {
+        // 从草稿发送：把草稿笔记改写成"发出邮件"并移动到已发送目录（不新建重复笔记、不删除草稿）
+        await vault.modify(draftFile, markdown);
+        await vault.rename(draftFile, finalFilePath);
+        console.log(`草稿已转为已发送邮件: ${finalFilePath}`);
+      } else {
+        await vault.create(finalFilePath, markdown);
+      }
+
       console.log(`已发送邮件保存成功: ${finalFilePath}`);
     } catch (err) {
       console.error('保存已发送邮件时出错:', err);
@@ -5305,6 +6144,24 @@ ${sentEmail.text}
     // 链接
     html = html.replace(/\[(.*?)\]\((.*?)\)/g, '<a href="$2">$1</a>');
     
+    // 表格（必须在处理换行之前，否则行分隔会被 <br> 破坏）
+    // GFM 管道表格：| a | b |，下一行为 | --- | --- | 分隔线
+    html = html.replace(/(?:^|\n)(\s*\|[^\n]*\|\s*\n?)+/g, block => {
+      const lines = block.replace(/^\n?/, '').split('\n').map(l => l.trim()).filter(l => l.length > 0);
+      if (lines.length < 2) return block;
+      const isSep = (l: string) => /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$/.test(l);
+      if (!isSep(lines[1])) return block; // 非标准表格（缺分隔行）保持原样，避免误转换
+      const parseRow = (l: string) => l.replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+      const head = parseRow(lines[0]);
+      const body = lines.slice(2).map(parseRow);
+      let table = '<table border="1" cellpadding="4" cellspacing="0"><thead><tr>' +
+        head.map(c => `<th>${c}</th>`).join('') + '</tr></thead><tbody>';
+      for (const row of body) {
+        table += '<tr>' + row.map(c => `<td>${c}</td>`).join('') + '</tr>';
+      }
+      return '\n' + table + '</tbody></table>\n';
+    });
+    
     // 换行
     html = html.replace(/\n/g, '<br>');
     
@@ -5330,6 +6187,61 @@ function safeDecodeURIComponent(str: string): string {
   }
 }
 
+/**
+ * 将 HTML 中的表格转为 Markdown 管道表格（其余部分取文本）。
+ * 用于回复/转发时把原邮件表格带回编辑器，保证发送时可原样还原。
+ */
+function htmlTablesToMarkdown(html: string): string {
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(html, 'text/html');
+    let out = '';
+    const emit = (node: Node) => {
+      node.childNodes.forEach(child => {
+        if (child.nodeType === Node.TEXT_NODE) {
+          out += child.textContent || '';
+        } else if (child.nodeType === Node.ELEMENT_NODE) {
+          const el = child as HTMLElement;
+          if (el.tagName === 'TABLE') {
+            out += '\n' + tableToMarkdown(el) + '\n';
+          } else if (el.tagName === 'BR') {
+            out += '\n';
+          } else {
+            // 块级元素前换行，避免段落/单元格文本粘连
+            if (/^(DIV|P|TR|LI|H[1-6]|TABLE)$/.test(el.tagName)) out += '\n';
+            emit(el);
+          }
+        }
+      });
+    };
+    emit(doc.body);
+    return out;
+  } catch (err) {
+    console.error('HTML 表格转 Markdown 失败:', err);
+    return html;
+  }
+}
+
+/** 单张 HTML 表格转 GFM 管道表格；非标准表格（含不匹配的分隔行）原样返回文字 */
+function tableToMarkdown(table: HTMLElement): string {
+  const rows: string[][] = [];
+  table.querySelectorAll('tr').forEach(tr => {
+    const cells: string[] = [];
+    tr.querySelectorAll('th,td').forEach(td => {
+      cells.push((td.textContent || '').replace(/\s+/g, ' ').trim());
+    });
+    if (cells.length) rows.push(cells);
+  });
+  if (!rows.length) return '';
+  const ncols = Math.max(...rows.map(r => r.length));
+  const pad = (r: string[]) => [...r, ...Array(ncols - r.length).fill('')];
+  const lines: string[] = [];
+  lines.push('| ' + pad(rows[0]).join(' | ') + ' |');
+  lines.push('| ' + Array(ncols).fill('---').join(' | ') + ' |');
+  for (let i = 1; i < rows.length; i++) lines.push('| ' + pad(rows[i]).join(' | ') + ' |');
+  return lines.join('\n');
+}
+
 function extractCleanEmailBody(fileContent: string): string {
   // 去掉 frontmatter
   let content = fileContent.replace(/^---[\s\S]*?---\s*/, '');
@@ -5337,7 +6249,12 @@ function extractCleanEmailBody(fileContent: string): string {
   content = content.replace(/\n?## 附件[\s\S]*?(?=\n## |$)/, '');
   // 去掉开头的一级标题行（# 主题）
   content = content.replace(/^\s*# [^\n]*\n?/, '');
-  return content.trim();
+  content = content.trim();
+  // 粘贴表格的邮件：正文是 HTML 表格，转成 Markdown 表格进编辑器，发送时原样还原
+  if (/<table[\s>]/i.test(content)) {
+    content = htmlTablesToMarkdown(content);
+  }
+  return content;
 }
 
 /**

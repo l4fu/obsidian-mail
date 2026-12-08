@@ -76,7 +76,7 @@ new Setting(containerEl)
 
 ✅ done : Foxmail 风格三栏邮件客户端视图（v1.1.0）
 
-✅ done : 收件人兼容这种格式的输入： 姜<jiangy36@chinatelecom.cn>,  余帅<yujs2@chinatelecom.cn>,   
+✅ done : 收件人兼容这种格式的输入： 张三<zhangsan@example.com>, 李四<lisi@example.com>,   
 （v1.1.0 已修复：新增 parseEmailList 健壮解析器，支持 姓名<邮箱>、中英文逗号/分号分隔、引号名称，并带邮箱格式校验）
 
 ✅ done : 转发的时候没有正确的读取附件，只是包含了附件的url ，导致对方打开时是一个无法访问的链接。
